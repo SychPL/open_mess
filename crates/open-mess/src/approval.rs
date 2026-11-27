@@ -96,11 +96,17 @@ impl Prompt {
             (Kind::Send, Lang::En) => "open_mess: approve send".into(),
             (Kind::Edit, Lang::En) => "open_mess: approve edit".into(),
             (Kind::React, Lang::En) => "open_mess: approve reaction".into(),
+            (Kind::Status, Lang::Pl) => "open_mess: zatwierdź zmianę statusu".into(),
+            (Kind::Status, Lang::En) => "open_mess: approve status change".into(),
             (Kind::ModuleTool(_), _) => {
                 format!("open_mess: {} - {}", lang.pick("zatwierdź", "approve"), first_sentence(&field(&preview.description)))
             }
         };
-        let conversation = format!("{} - {}", clean(&preview.account), clean(&preview.conversation_title));
+        // A status is the account's own: no conversation (spec 2026-11-27-set-status, 3.2).
+        let conversation = match preview.kind {
+            Kind::Status => clean(&preview.account),
+            _ => format!("{} - {}", clean(&preview.account), clean(&preview.conversation_title)),
+        };
         let participants = preview.participants.iter().map(|name| clean(name)).collect();
         let (text, target, reaction) = (field(&preview.text), field(&preview.target_text), field(&preview.reaction));
         let content = match (&preview.kind, &preview.target_text, lang) {
@@ -111,6 +117,14 @@ impl Prompt {
             (Kind::Edit, _, Lang::En) => format!("Before: {target}\nAfter: {text}"),
             (Kind::React, _, Lang::Pl) => format!("{reaction} pod: {target}"),
             (Kind::React, _, Lang::En) => format!("{reaction} on: {target}"),
+            (Kind::Status, _, _) if text.contains("keep_active: on") => format!(
+                "{text}\n\n{}",
+                lang.pick(
+                    "Inni będą widzieć konto jako dostępne, także gdy nie ma Cię przy komputerze.",
+                    "Others will see the account as available, also while you are away from the computer."
+                )
+            ),
+            (Kind::Status, _, _) => text,
             (Kind::ModuleTool(_), _, _) => {
                 let mut content = field(&preview.description);
                 if !preview.arguments.is_empty() {
@@ -643,6 +657,22 @@ mod tests {
             let prompt = Prompt::new(preview, lang);
             assert_eq!((prompt.title.as_str(), prompt.content.as_str()), (title, content));
         }
+        // A status: the account alone, its lines, and the warning while keep_active turns on.
+        let mut status = preview("a4", Kind::Status);
+        (status.conversation_title, status.participants) = (String::new(), Vec::new());
+        status.text = Some("availability: busy\nmessage: Back at 3".into());
+        for (lang, title) in [(Lang::Pl, "open_mess: zatwierdź zmianę statusu"), (Lang::En, "open_mess: approve status change")] {
+            let prompt = Prompt::new(&status, lang);
+            assert_eq!(
+                (prompt.title.as_str(), prompt.content.as_str(), prompt.conversation.as_str()),
+                (title, "availability: busy\nmessage: Back at 3", "Ann (teams:ann)")
+            );
+        }
+        status.text = Some("keep_active: on until turned off".into());
+        assert_eq!(
+            Prompt::new(&status, Lang::En).content,
+            "keep_active: on until turned off\n\nOthers will see the account as available, also while you are away from the computer."
+        );
         // The toast and the dialog speak the prompt's language; the arguments stay.
         send.target_text = None;
         let toast = Prompt::new(&send, Lang::Pl).toast();

@@ -1,6 +1,6 @@
 //! The shared tools of spec 8.5: their argument schemas, the arguments a module gets, the results
 //! a module may return, and attachments, which the core writes to disk. The writes (`send`,
-//! `edit_message`, `react`) and `pending` run through pending actions (pending.rs).
+//! `edit_message`, `react`, `set_status`) and `pending` run through pending actions (pending.rs).
 //!
 //! Other people's content (message text, names, titles, file names) lives only under keys named
 //! `untrusted`, and every result that has any says so in `untrusted_notice` (spec 8.5, AGENTS.md).
@@ -37,6 +37,12 @@ pub const MAX_TEXT: usize = 28_000;
 const MAX_REACTION: usize = 64;
 /// The longest conversation or message id a write takes, in characters: actions keep them.
 const MAX_ID: usize = 1024;
+/// The longest status note, in characters (spec 2026-11-27-set-status, 3.1).
+pub const MAX_NOTE: usize = 280;
+/// The longest activity name `get_status` passes on.
+const MAX_ACTIVITY: usize = 64;
+/// How far ahead a status's `until` may be.
+const MAX_UNTIL: chrono::TimeDelta = chrono::TimeDelta::days(31);
 
 /// The shared tools, as both front ends list them.
 pub fn tools() -> Vec<ToolInfo> {
@@ -153,8 +159,33 @@ pub fn tools() -> Vec<ToolInfo> {
             &["account", "conversation", "message", "reaction"],
         ),
         tool(
+            "get_status",
+            "The account's status as others see it: availability (available, busy, do_not_disturb, be_right_back, away, offline or \
+             unknown), the platform's activity, the status message and whether the availability is set by hand (forced) and until \
+             when. keep_active says whether open_mess keeps the account active (set_status); what others see is availability.",
+            json!({"account": account}),
+            &["account"],
+        ),
+        tool(
+            "set_status",
+            "Sets the account's status, which everyone who can see the user's status sees, the official app included. availability \
+             sets it by hand (offline is appear offline, auto goes back to the automatic status), message sets the status message \
+             (empty clears it), until ends what this call sets. keep_active true keeps the account active while the user is away \
+             from the computer, as an active device does, until keep_active false or until; it goes alone, and a status set by hand \
+             other than available still shows over it. If open_mess stops, the status falls back within minutes. Runs, waits for \
+             approval or is refused like send, under the account's write permission.",
+            json!({
+                "account": account,
+                "availability": {"type": "string", "enum": ["available", "busy", "do_not_disturb", "be_right_back", "away", "offline", "auto"]},
+                "message": {"type": "string", "maxLength": MAX_NOTE, "description": "The status message, one line; empty clears it."},
+                "until": string("When what this call sets ends (RFC 3339), within 31 days."),
+                "keep_active": {"type": "boolean", "description": "Keep the account active (true) or stop (false); alone, with until at most."},
+            }),
+            &["account"],
+        ),
+        tool(
             "pending",
-            "The writes (send, edit, react) of the last 7 days, newest first, and their states: waiting (for the user's approval), \
+            "The writes (send, edit, react, set_status) of the last 7 days, newest first, and their states: waiting (for the user's approval), \
              approved (running), done, rejected, expired, voided (the conversation or message changed after the approval, or the user \
              turned writing off; nothing was sent), uncertain (it may have reached the platform: check the conversation before trying again) or failed. Never \
              shows message text.",
@@ -195,6 +226,8 @@ pub fn validate(tool: &str, args: Value) -> Result<Args, ToolError> {
         "send" => strict::<SendArgs>(args)?,
         "edit_message" => strict::<EditArgs>(args)?,
         "react" => strict::<ReactArgs>(args)?,
+        "get_status" => strict::<GetStatusArgs>(args)?,
+        "set_status" => set_status_args(args)?,
         "pending" => strict::<PendingArgs>(args)?,
         _ => return Err(ToolError::UnknownTool(tool.into())),
     };
@@ -362,6 +395,72 @@ struct ReactArgs {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct GetStatusArgs {
+    account: String,
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum StatusValue {
+    Available,
+    Busy,
+    DoNotDisturb,
+    BeRightBack,
+    Away,
+    Offline,
+    Auto,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SetStatusArgs {
+    account: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    availability: Option<StatusValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    until: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keep_active: Option<bool>,
+}
+
+/// `set_status`'s arguments (spec 2026-11-27-set-status, 3.1): `keep_active` alone, else
+/// `availability` or `message`; `until` normalized to UTC, and only where it ends something.
+fn set_status_args(args: Value) -> Result<Value, ToolError> {
+    let invalid = |why: &str| ToolError::InvalidArgs(why.into());
+    let mut typed: SetStatusArgs = serde_json::from_value(args).map_err(|err| ToolError::InvalidArgs(err.to_string()))?;
+    if let Some(message) = &typed.message {
+        // What the approval shows is exactly what goes out: one line, nothing the approval hides.
+        let one_line = !message.contains(['\n', '\u{2028}', '\u{2029}']) && crate::approval::clean(message) == *message;
+        if message.chars().count() > MAX_NOTE || !one_line {
+            return Err(invalid("message must be one line of at most 280 characters, without control or direction characters"));
+        }
+    }
+    if let Some(until) = &typed.until {
+        let at = chrono::DateTime::parse_from_rfc3339(until).map_err(|_| invalid("until must be an RFC 3339 time"))?.with_timezone(&chrono::Utc);
+        let now = chrono::Utc::now();
+        if at <= now || at > now + MAX_UNTIL {
+            return Err(invalid("until must be in the next 31 days"));
+        }
+        typed.until = Some(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    }
+    let ends_something = match typed.keep_active {
+        Some(_) if typed.availability.is_some() || typed.message.is_some() => {
+            return Err(invalid("keep_active goes alone, without availability or message"));
+        }
+        Some(keep) => keep,
+        None if typed.availability.is_none() && typed.message.is_none() => return Err(invalid("give availability, message or keep_active")),
+        None => typed.availability.is_some_and(|a| a != StatusValue::Auto) || typed.message.as_ref().is_some_and(|m| !m.is_empty()),
+    };
+    if typed.until.is_some() && !ends_something {
+        return Err(invalid("until needs an availability other than auto, a message or keep_active true to end"));
+    }
+    serde_json::to_value(typed).map_err(|err| ToolError::InvalidArgs(err.to_string()))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct PendingArgs {
     account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -460,6 +559,44 @@ struct ExampleText {
     text: String,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReadAvailability {
+    Available,
+    Busy,
+    DoNotDisturb,
+    BeRightBack,
+    Away,
+    Offline,
+    Unknown,
+}
+
+/// `get_status`'s result as a module gives it; the core adds `keep_active` itself.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Status {
+    availability: ReadAvailability,
+    forced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message_until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    until: Option<String>,
+}
+
+impl Status {
+    /// The activity cut to identifier characters, the message to its length.
+    fn cleaned(mut self) -> Status {
+        let activity = self.activity.map(|a| a.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(MAX_ACTIVITY).collect::<String>());
+        self.activity = activity.filter(|a| !a.is_empty());
+        self.message = self.message.map(|m| m.chars().take(MAX_NOTE).collect());
+        self
+    }
+}
+
 /// A module's result for `tool`, parsed strictly, with the untrusted notice when it has any
 /// untrusted content.
 pub fn parse_module_result(tool: &str, json: &str) -> Result<Value, ToolError> {
@@ -481,6 +618,10 @@ pub(crate) fn parse(tool: &str, json: &str) -> Result<Value, ToolError> {
         "unread" => typed::<Items<UnreadConversation>>(json),
         "mentions" | "read_messages" | "search" => typed::<Items<Message>>(json),
         "writing_context" => typed::<WritingContext>(json),
+        "get_status" => {
+            let invalid = |_| ToolError::Module("module returned an invalid result".into());
+            serde_json::to_value(serde_json::from_str::<Status>(json).map_err(invalid)?.cleaned()).map_err(invalid)
+        }
         _ => Err(ToolError::UnknownTool(tool.into())),
     }
 }

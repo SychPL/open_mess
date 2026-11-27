@@ -227,12 +227,19 @@ impl Accounts {
             state: state_name(SessionState::Online).into(),
         };
         // An account being removed stays so: its removal is not undone by a sign-in that ends
-        // meanwhile.
-        let changed = self.store().conn().execute(
+        // meanwhile. A new account never takes over a `keep_active` left by an earlier one of its
+        // id (spec 2026-11-27-set-status, 3.4); a sign-in again keeps it.
+        let store = self.store();
+        let known: bool = store.conn().query_row("SELECT EXISTS(SELECT 1 FROM accounts WHERE id = ?1)", [&account.id], |row| row.get(0))?;
+        let changed = store.conn().execute(
             "INSERT INTO accounts (id, module, module_account, display_name, state) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (id) DO UPDATE SET display_name = excluded.display_name, state = excluded.state WHERE accounts.state <> ?6",
             [&account.id, &account.module, &account.module_account, &account.display_name, &account.state, REMOVING],
         )?;
+        if changed != 0 && !known {
+            store.conn().execute("DELETE FROM keep_active WHERE account = ?1", [&account.id])?;
+        }
+        drop(store);
         if changed == 0 {
             return Err(Error::Account(match i18n::current() {
                 Lang::Pl => format!("konto {} jest usuwane", account.id),
@@ -572,6 +579,7 @@ impl Accounts {
             store.conn().execute("DELETE FROM pending WHERE account = ?1", [id])?;
             store.conn().execute("DELETE FROM trigger_rules WHERE account = ?1", [id])?;
             store.conn().execute("DELETE FROM trigger_seen WHERE account = ?1", [id])?;
+            store.conn().execute("DELETE FROM keep_active WHERE account = ?1", [id])?;
             store.conn().execute("DELETE FROM accounts WHERE id = ?1", [id])?;
         }
         // Best effort: a file an agent still has open stays until the attachments' retention.

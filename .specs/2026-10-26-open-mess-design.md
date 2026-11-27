@@ -48,7 +48,7 @@ Etap 1 jest skończony, gdy:
 
 - moduły Discord i Slack (następne w kolejce, ale nie w tym kawałku pracy),
 - spotkania, transkrypcje, głos, wideo (etapy 2 i 3),
-- statusy obecności, tworzenie zespołów i kanałów, zaproszenia, dołączanie do zespołów/serwerów, rozpoczynanie rozmów z nowymi osobami,
+- statusy obecności (od 2026-11-27 własny status konta jest w zakresie: `.specs/2026-11-27-set-status.md`), tworzenie zespołów i kanałów, zaproszenia, dołączanie do zespołów/serwerów, rozpoczynanie rozmów z nowymi osobami,
 - interfejs do czatowania dla człowieka,
 - Linux i macOS jako platforma produktu (nie wydajemy, nie testujemy okna, logowania WAM ani autostartu). CI uruchamia jednak testy rdzenia także na Linuksie, żeby rdzeń nie zależał od Windows,
 - sklep / podpisywanie modułów od osób trzecich,
@@ -140,6 +140,7 @@ Czytanie:
 Pisanie:
 - `send` - wysłanie wiadomości; odpowiedź w wątku i odpowiedź na konkretną wiadomość jako parametry,
 - `edit_message`, `react`,
+- `set_status` - status konta (dostępność, opis statusu, `keep_active`) i `get_status` do jego odczytu (`.specs/2026-11-27-set-status.md`),
 - `pending` - stan akcji piszących: czekających na zatwierdzenie i wykonanych samodzielnie (oczekuje / wykonano / odrzucono / wygasło / niepewne).
 
 Wynik niepewny (recenzja R7): jeśli platforma mogła przyjąć akcję, ale odpowiedź nie dotarła (np. limit czasu), akcja ma stan "niepewne" i nie jest automatycznie ponawiana. Moduł nadaje każdej wysyłce własny identyfikator klienta (jeśli platforma go obsługuje) i przy następnej okazji sprawdza w rozmowie, czy wiadomość istnieje, zmieniając stan na "wykonano" albo pozwalając ponowić bez duplikatu. Dla edycji i reakcji moduł sprawdza aktualną treść wiadomości albo obecność reakcji (recenzja R8).
@@ -227,7 +228,7 @@ Wymaganie nadrzędne (sekcja 6). open_mess zachowuje się jak osobne urządzenie
 - własna rejestracja punktu końcowego: raz wygenerowany i zapamiętany UUID v4 (`PUT v2/users/ME/endpoints/<uuid>`, ten sam UUID jako `epid` w Trouter i `registrationId` w rejestratorze) i własny identyfikator urządzenia; nigdy identyfikatory oficjalnego klienta,
 - nie czyta ani nie zapisuje niczego w danych oficjalnego klienta (`%LOCALAPPDATA%\Packages\MSTeams_8wekyb3d8bbwe\` i podobne),
 - nie zapisuje stanu przeczytania. Osobnego endpointu potwierdzeń odczytu nie ma; zakazane są konkretne zapisy: właściwość `consumptionhorizon`, `consumptionHorizonBookmark`, `isread` wiadomości, `l2ch` w metadanych użytkownika, "oznacz wszystko jako przeczytane" (`appConsumptionHorizon`) i zbiorcze zapisy właściwości. Moduł zapisuje właściwości wyłącznie z listy dozwolonych nazw, na której jest tylko `emotions` (reakcje),
-- nie wywołuje `activeendpoint`, nie publikuje obecności ani aktywności użytkownika w Trouter (żeby nie przejmować powiadomień z telefonu ani statusu),
+- nie wywołuje `activeendpoint`, nie publikuje obecności ani aktywności użytkownika w Trouter (żeby nie przejmować powiadomień z telefonu ani statusu); odstępstwa: status ustawiony narzędziem `set_status` i, gdy użytkownik włączy `keep_active`, jeden własny endpoint obecności zgłaszający aktywność (`.specs/2026-11-27-set-status.md`, O4 i O5),
 - szanuje limity serwera tak jak oficjalny klient: honoruje `Retry-After`, rezygnuje, gdy przekracza on 300 s, najwyżej 4 ponowienia z wykładniczym odstępem, zapytania w tle oznaczone niskim priorytetem,
 - test akceptacyjny: tydzień równoległej pracy z oficjalnym klientem bez objawów z sekcji 6.
 

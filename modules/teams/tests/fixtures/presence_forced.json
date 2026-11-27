@@ -1,0 +1,29 @@
+[
+  {
+    "etag": "AAAAAAAAAAA",
+    "etagMatch": false,
+    "mri": "8:orgid:00000000-0000-4000-8000-000000000001",
+    "status": 20000,
+    "presence": {
+      "activity": "Busy",
+      "availability": "Busy",
+      "calendarData": {"isOutOfOffice": false},
+      "capabilities": [],
+      "deviceType": "Desktop",
+      "forcedAvailability": {
+        "activity": "Busy",
+        "availability": "Busy",
+        "expiry": "2027-01-15T08:09:00.0000000Z",
+        "publishTime": "2027-01-15T08:00:00.0000000Z"
+      },
+      "lastActiveTime": "2027-01-15T07:55:00.0000000Z",
+      "note": {
+        "message": "Back at &lt;3 &amp; later",
+        "publishTime": "2027-01-15T08:00:00.0000000Z",
+        "expiry": "2027-01-15T08:09:00.0000000Z"
+      },
+      "sourceNetwork": "Self",
+      "workLocation": {"expiry": "2027-01-15T10:37:00.0000000Z", "location": "Remote", "locationSource": "SyntheticSource", "maxShared": "Location"}
+    }
+  }
+]

@@ -40,6 +40,8 @@ pub struct ServiceDirectory {
     pub search: Option<Url>,
     /// `mcpService`, a meeting's artifacts (docs 9.3).
     pub mcp_service: Option<Url>,
+    /// `unifiedPresence`, the presence service (docs 12.2, "Live results" 23).
+    pub presence: Option<Url>,
 }
 
 /// The authz request with the headers the live check sent (docs/protocols/teams.md "Live
@@ -75,6 +77,7 @@ pub fn decode(body: &[u8], now_ms: i64) -> Result<Session, ProtoError> {
         middle_tier: url("middleTier")?,
         search: url("search")?,
         mcp_service: url("mcpService")?,
+        presence: url("unifiedPresence")?,
     };
 
     let (skype_token, expires_at_ms) = match v.get("tokens") {
@@ -111,6 +114,7 @@ mod tests {
         assert_eq!(s.directory.chat_regional.as_ref().map(Url::as_str), Some("https://emea.ng.msg.teams.microsoft.com/"));
         assert_eq!(s.directory.ams.as_ref().map(Url::as_str), Some("https://eu-prod.asyncgw.teams.microsoft.com/"));
         assert_eq!(s.directory.search.as_ref().map(Url::as_str), Some("https://teams.microsoft.com/api/search/emea"));
+        assert_eq!(s.directory.presence.as_ref().map(Url::as_str), Some("https://presence.teams.microsoft.com/"));
         assert_eq!(s.skype_token.as_ref().map(SecretString::expose), Some("synthetic-skype-token-not-a-real-one"));
         assert_eq!(s.expires_at_ms, Some(NOW + 4_500_000));
     }

@@ -369,7 +369,7 @@ impl Registry {
             return serde_json::to_value(outcome).map_err(failed);
         }
         match (name, args.account) {
-            ("accounts", _) => list_accounts(accounts),
+            ("accounts", _) => list_accounts(accounts, pending),
             ("pending", account) => {
                 if let Some(id) = &account {
                     find(accounts, id)?;
@@ -378,6 +378,7 @@ impl Registry {
                 let limit = args.module_args.get("limit").and_then(Value::as_u64).and_then(|limit| u32::try_from(limit).ok()).unwrap_or(20);
                 pending.list(account.as_deref(), state, limit)
             }
+            ("get_status", Some(id)) => get_status(accounts, pending, &id, &args.module_args).await,
             (_, None) => fan_out(accounts, name, &args.module_args).await,
             ("get_attachment", Some(id)) => get_attachment(accounts, &id, &args.module_args).await,
             (_, Some(id)) => {
@@ -560,7 +561,35 @@ fn drop_unreadable(accounts: &Accounts, account: &str, tool: &str, result: &mut 
     Ok(())
 }
 
-fn list_accounts(accounts: &Accounts) -> Result<Value, ToolError> {
+/// `get_status` (spec 2026-11-27-set-status, 3.1): the account's own read permission, not any
+/// conversation's; `keep_active` from the core's own row.
+async fn get_status(accounts: &Accounts, pending: &Pending, id: &str, args: &Value) -> Result<Value, ToolError> {
+    let account = find(accounts, id)?;
+    if !permissions::effective(&accounts.store(), &account.id, None).map_err(failed)?.read {
+        return Err(ToolError::NotAllowed("reading this account is not allowed".into()));
+    }
+    let handle = module(accounts, &account)?;
+    let json = within(&account.module, handle.call(&account.module_account, "get_status", &args.to_string())).await?;
+    let mut result = shared::parse("get_status", &json)?;
+    if let Value::Object(map) = &mut result {
+        map.extend(keep_active_fields(pending, &account.id)?);
+        map.insert("account".into(), account.id.into());
+    }
+    Ok(result)
+}
+
+/// `keep_active` and, if it ends, `keep_active_until` of an account.
+fn keep_active_fields(pending: &Pending, account: &str) -> Result<serde_json::Map<String, Value>, ToolError> {
+    let mut fields = serde_json::Map::new();
+    let until = pending.keep_active(account).map_err(failed)?;
+    fields.insert("keep_active".into(), until.is_some().into());
+    if let Some(Some(until)) = until {
+        fields.insert("keep_active_until".into(), crate::pending::time(until).into());
+    }
+    Ok(fields)
+}
+
+fn list_accounts(accounts: &Accounts, pending: &Pending) -> Result<Value, ToolError> {
     let modules = accounts.modules().list();
     let platform = |module: &str| {
         modules.iter().find(|info| info.name == module && info.state != ModuleState::PendingReplacement).map(|info| info.platform.clone())
@@ -570,15 +599,22 @@ fn list_accounts(accounts: &Accounts) -> Result<Value, ToolError> {
         .map_err(failed)?
         .iter()
         .map(|account| {
-            json!({
+            let mut item = json!({
                 "id": account.id,
                 "module": account.module,
                 "platform": platform(&account.module),
                 "display_name": account.display_name,
                 "state": accounts.effective_state(account),
-            })
+            });
+            // The status is the account's: shown only where the account may be read.
+            if permissions::effective(&accounts.store(), &account.id, None).map_err(failed)?.read
+                && let Value::Object(map) = &mut item
+            {
+                map.extend(keep_active_fields(pending, &account.id)?);
+            }
+            Ok(item)
         })
-        .collect();
+        .collect::<Result<_, ToolError>>()?;
     Ok(json!({"items": items}))
 }
 

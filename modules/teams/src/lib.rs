@@ -12,6 +12,7 @@ pub mod manifest;
 pub mod meetings;
 pub mod oauth;
 pub mod poll;
+pub mod presence;
 pub mod retry;
 pub mod sdp;
 pub mod search;
@@ -29,6 +30,8 @@ mod api;
 mod component;
 #[cfg(target_arch = "wasm32")]
 mod live;
+#[cfg(target_arch = "wasm32")]
+mod status;
 #[cfg(target_arch = "wasm32")]
 mod tools;
 

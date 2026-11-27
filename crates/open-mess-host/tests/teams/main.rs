@@ -9,6 +9,7 @@
 mod common;
 mod fake;
 mod no_wam;
+mod status;
 
 use std::net::SocketAddr;
 use std::path::Path;

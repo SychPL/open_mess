@@ -59,6 +59,7 @@ impl module::Guest for Teams {
     fn sign_out(account: String) {
         api::begin();
         crate::live::sign_out(&account);
+        crate::status::sign_out(&account);
         api::sign_out(&account);
     }
 
