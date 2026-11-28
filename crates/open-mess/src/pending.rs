@@ -653,6 +653,26 @@ impl Pending {
         Ok(until.filter(|until| until.is_none_or(|until| until > now_ms())))
     }
 
+    /// Tells the module to end `keep_active` at once, best effort, after the row went with writing
+    /// set to never (spec 2026-11-27-set-status, 3.4): the status comes back without waiting for the
+    /// service to let the endpoint go. A no-op outside the runtime or while the row is back.
+    pub fn keep_active_off(self: &Arc<Self>, account: &str) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let (pending, id) = (Arc::clone(self), account.to_owned());
+        runtime.spawn(async move {
+            let _lock = pending.keep_active.lock().await;
+            if pending.keep_active(&id).ok().flatten().is_some() {
+                return;
+            }
+            let Some(account) = pending.accounts.get(&id).ok().flatten() else { return };
+            if pending.accounts.effective_state(&account) != ONLINE {
+                return;
+            }
+            let Some(_running) = pending.accounts.module_writes().start() else { return };
+            let _ = pending.call_status(&account, KEEP_ACTIVE_OFF).await;
+        });
+    }
+
     /// Beats every account with `keep_active` on, then waits `every`, for the daemon's lifetime.
     pub async fn keep_active_clock(self: Arc<Self>, every: Duration) {
         loop {

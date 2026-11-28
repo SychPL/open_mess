@@ -221,6 +221,10 @@ async fn keep_active_skips_accounts_that_cannot_beat_and_stops_when_writing_goes
     assert_eq!(pending(&d).keep_active(ACCOUNT).unwrap(), None);
     pending(&d).beat().await;
     assert_eq!(status_calls(&d).await.len(), 2);
+    // The window tells the module at once, so the status comes back without waiting.
+    pending(&d).keep_active_off(ACCOUNT);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(status_calls(&d).await.last(), Some(&json!({"keep_active": false})));
     // Readable accounts only show the mode.
     permissions::set(&common::store(d.dir.path()), ACCOUNT, None, false, Write::Never).unwrap();
     assert!(d.registry.call("accounts", json!({})).await.unwrap()["items"][0].get("keep_active").is_none());
