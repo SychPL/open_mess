@@ -11,11 +11,12 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::{Child, Command};
+use tokio::sync::Notify;
 
 use super::engine::{Batch, DeliveryResult};
 use super::rules::Spawn;
@@ -39,6 +40,8 @@ pub struct Runs {
     timeout: Duration,
     /// Where programs that could not start are counted.
     counters: Counters,
+    /// Woken whenever a run ends.
+    nudge: OnceLock<Arc<Notify>>,
     state: Mutex<State>,
 }
 
@@ -68,7 +71,12 @@ impl Runs {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        Arc::new(Runs { dir, timeout, counters, state: Mutex::new(State::default()) })
+        Arc::new(Runs { dir, timeout, counters, nudge: OnceLock::new(), state: Mutex::new(State::default()) })
+    }
+
+    /// Wakes `nudge` whenever a run ends. Set once; a second call is ignored.
+    pub fn on_finished(&self, nudge: Arc<Notify>) {
+        let _ = self.nudge.set(nudge);
     }
 
     /// Programs running now.
@@ -87,12 +95,18 @@ impl Runs {
 
     /// Ends a run of `rule` and takes the oldest waiting batch that may run now, if any.
     fn finished(&self, rule: &str) -> Option<Queued> {
-        let mut state = self.lock();
-        state.running.remove(rule);
-        let next = state.queued.iter().position(|queued| !state.running.contains(&queued.rule))?;
-        let next = state.queued.remove(next)?;
-        state.running.insert(next.rule.clone());
-        Some(next)
+        let next = {
+            let mut state = self.lock();
+            state.running.remove(rule);
+            let next = state.queued.iter().position(|queued| !state.running.contains(&queued.rule));
+            next.and_then(|next| state.queued.remove(next)).inspect(|next| {
+                state.running.insert(next.rule.clone());
+            })
+        };
+        if let Some(nudge) = self.nudge.get() {
+            nudge.notify_one();
+        }
+        next
     }
 }
 
@@ -121,48 +135,111 @@ pub fn deliver(runs: &Arc<Runs>, rule: &str, spawn: &Spawn, batch: &Batch, still
 
 /// Runs the batch, then whatever waited for the slot it frees and may still run.
 async fn run_all(runs: Arc<Runs>, first: Queued) {
-    let mut next = Some(first);
-    let mut waited = false;
+    if run_one(&runs, &first.spawn, &first.input).await.is_err() {
+        // ponytail: counted only; why it failed waits for a log sink.
+        runs.counters.count(&first.rule, |counters| &mut counters.failed_to_start);
+    }
+    let next = runs.finished(&first.rule);
+    run_waiting(runs, next).await;
+}
+
+/// Runs `next`, a batch that waited and already holds its slot, if it may still run; then the
+/// batches that waited for the slots this frees.
+async fn run_waiting(runs: Arc<Runs>, mut next: Option<Queued>) {
     while let Some(run) = next {
-        if (!waited || (run.still_allowed)()) && run_one(&runs, &run.spawn, &run.input).await.is_err() {
-            // ponytail: counted only; why it failed waits for a log sink.
+        if (run.still_allowed)() && run_one(&runs, &run.spawn, &run.input).await.is_err() {
             runs.counters.count(&run.rule, |counters| &mut counters.failed_to_start);
         }
         next = runs.finished(&run.rule);
-        waited = true;
+    }
+}
+
+/// How [`start_now`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// The process is running.
+    Started,
+    /// The rule's program runs or [`MAX_RUNS`] do; nothing was queued.
+    Busy,
+    /// The process could not be started.
+    Failed,
+}
+
+/// Starts `spawn` for `rule` now, or says [`Start::Busy`]; never queues, so the caller keeps the
+/// event and asks again. [`Start::Started`] is returned once the process has really started. A
+/// failed start is not counted here: the caller counts it.
+pub async fn start_now(runs: &Arc<Runs>, rule: &str, spawn: &Spawn, input: Vec<u8>) -> Start {
+    {
+        let mut state = runs.lock();
+        if state.running.contains(rule) || state.running.len() >= MAX_RUNS {
+            return Start::Busy;
+        }
+        state.running.insert(rule.to_owned());
+    }
+    match start_child(runs, spawn, &input) {
+        Ok((child, event_file)) => {
+            let runs = Arc::clone(runs);
+            let rule = rule.to_owned();
+            tokio::spawn(async move {
+                let _ = see_through(&runs, child, &event_file, &input).await;
+                let next = runs.finished(&rule);
+                run_waiting(runs, next).await;
+            });
+            Start::Started
+        }
+        Err(_) => {
+            if let Some(next) = runs.finished(rule) {
+                tokio::spawn(run_waiting(Arc::clone(runs), Some(next)));
+            }
+            Start::Failed
+        }
     }
 }
 
 async fn run_one(runs: &Runs, spawn: &Spawn, input: &[u8]) -> std::io::Result<()> {
+    let (child, event_file) = start_child(runs, spawn, input)?;
+    see_through(runs, child, &event_file, input).await
+}
+
+/// Writes the event file and starts the program. On an error no file is left.
+fn start_child(runs: &Runs, spawn: &Spawn, input: &[u8]) -> std::io::Result<(Child, PathBuf)> {
     let event_file = write_event_file(&runs.dir, input)?;
-    let result = async {
-        let mut command = Command::new(&spawn.program);
-        command.args(&spawn.args).env(EVENT_FILE_VAR, &event_file).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-        command.kill_on_drop(true);
-        if let Some(dir) = &spawn.working_dir {
-            command.current_dir(dir);
-        }
-        // The daemon has no console; without this, a console program would open a window.
-        #[cfg(windows)]
-        command.creation_flags(CREATE_NO_WINDOW);
-        let mut child = command.spawn()?;
-        let stdin = child.stdin.take();
-        let write = async {
-            if let Some(mut stdin) = stdin {
-                // A program that exits without reading its input is fine.
-                let _ = stdin.write_all(input).await;
-            }
-        };
-        match tokio::time::timeout(runs.timeout, async { tokio::join!(write, child.wait()).1 }).await {
-            Ok(status) => status.map(drop),
-            Err(_) => {
-                kill_tree(&mut child).await;
-                Ok(())
-            }
+    let mut command = Command::new(&spawn.program);
+    command.args(&spawn.args).env(EVENT_FILE_VAR, &event_file).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    command.kill_on_drop(true);
+    if let Some(dir) = &spawn.working_dir {
+        command.current_dir(dir);
+    }
+    // The daemon has no console; without this, a console program would open a window.
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    match command.spawn() {
+        Ok(child) => Ok((child, event_file)),
+        Err(err) => {
+            let _ = std::fs::remove_file(&event_file);
+            Err(err)
         }
     }
-    .await;
-    let _ = std::fs::remove_file(&event_file);
+}
+
+/// Feeds the program its input, waits for it (stopping it after the timeout) and deletes the
+/// event file.
+async fn see_through(runs: &Runs, mut child: Child, event_file: &Path, input: &[u8]) -> std::io::Result<()> {
+    let stdin = child.stdin.take();
+    let write = async {
+        if let Some(mut stdin) = stdin {
+            // A program that exits without reading its input is fine.
+            let _ = stdin.write_all(input).await;
+        }
+    };
+    let result = match tokio::time::timeout(runs.timeout, async { tokio::join!(write, child.wait()).1 }).await {
+        Ok(status) => status.map(drop),
+        Err(_) => {
+            kill_tree(&mut child).await;
+            Ok(())
+        }
+    };
+    let _ = std::fs::remove_file(event_file);
     result
 }
 
