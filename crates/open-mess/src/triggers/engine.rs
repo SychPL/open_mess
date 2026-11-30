@@ -228,6 +228,7 @@ impl<D: Delivery> Engine<D> {
                         Condition::Mention => mentions_me,
                         Condition::Conversation { id } => id == conversation,
                         Condition::From { senders } => senders.contains(&message.sender),
+                        Condition::Recording { .. } => false,
                     }
             });
             let fired: Vec<Rule> = fired.collect();

@@ -167,6 +167,27 @@ async fn remove_account_deletes_secrets_and_signs_out() {
 }
 
 #[tokio::test]
+async fn removing_an_account_forgets_its_rules_recordings() {
+    let d = daemon(&[ECHO]).await;
+    let store = common::store(d.dir.path());
+    // Rows as the recording trigger leaves them; the rule is inserted directly because saving one
+    // is refused where recordings are not supported.
+    for (rule, account) in [("ra", "test-echo:a"), ("rb", "test-echo:b")] {
+        let json = r#"{"condition":{"type":"recording"},"action":{"type":"channel","fallback_spawn":null},"quiet_hours":null,"max_per_hour":6,"quiet_ms":60000,"max_delay_ms":300000}"#;
+        store
+            .conn()
+            .execute("INSERT INTO trigger_rules (id, account, rule, enabled, created_ms) VALUES (?1, ?2, ?3, 1, 0)", (rule, account, json))
+            .unwrap();
+        store.conn().execute("INSERT INTO trigger_recordings (rule, recording, state, at_ms) VALUES (?1, 'x', 'done', 1)", [rule]).unwrap();
+    }
+    d.accounts.add("test-echo", info("a")).unwrap();
+    d.accounts.remove("test-echo:a").await.unwrap();
+    let left: Vec<String> =
+        store.conn().prepare("SELECT rule FROM trigger_recordings").unwrap().query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(left, ["rb"]);
+}
+
+#[tokio::test]
 async fn restore_sets_account_states() {
     let d = daemon(&[ECHO]).await;
     // test-echo restores only account "known".

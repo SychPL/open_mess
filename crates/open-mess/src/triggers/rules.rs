@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Error;
 use crate::permissions::{self, Write};
+use crate::recording;
 use crate::store::Store;
 
 /// What [`put`] returns when agents woken by the rule may write without the user's approval
@@ -68,6 +69,23 @@ pub enum Condition {
     Conversation { id: String },
     /// A message from one of these people (the platform's sender ids).
     From { senders: Vec<String> },
+    /// A finished call recording (spec 2026-11-27-recording-trigger, 5.1): captions of the rule's
+    /// account, or audio for the `local` account.
+    Recording {
+        /// Shorter recordings are skipped; 0 to 60.
+        #[serde(default = "one")]
+        min_minutes: u8,
+        /// Also fire for captions recordings that failed.
+        #[serde(default)]
+        failed: bool,
+        /// Only recordings that ended since then fire; set by the core on every save.
+        #[serde(default)]
+        since_ms: u64,
+    },
+}
+
+fn one() -> u8 {
+    1
 }
 
 impl Condition {
@@ -77,6 +95,7 @@ impl Condition {
             Condition::Mention => "mention",
             Condition::Conversation { .. } => "conversation",
             Condition::From { .. } => "from",
+            Condition::Recording { .. } => "recording",
         }
     }
 }
@@ -120,7 +139,13 @@ pub fn get(store: &Store, id: &str) -> Result<Option<Rule>, Error> {
 /// Saves a rule, new or changed, after checking it. Returns [`AUTONOMOUS_WARNING`] when agents it
 /// wakes could write without approval; the rule is saved anyway.
 pub fn put(store: &Store, rule: &Rule) -> Result<Option<&'static str>, Error> {
-    validate(rule)?;
+    put_with(store, rule, recording::SUPPORTED)
+}
+
+/// [`put`] where `recordings_supported` says whether this system keeps recordings.
+pub fn put_with(store: &Store, rule: &Rule, recordings_supported: bool) -> Result<Option<&'static str>, Error> {
+    validate(rule, recordings_supported)?;
+    let rule = &with_since(store, rule)?;
     let json = serde_json::to_string(rule).map_err(|err| Error::BadConfig(err.to_string()))?;
     let created_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX));
     store.conn().execute(
@@ -138,6 +163,7 @@ pub fn put(store: &Store, rule: &Rule) -> Result<Option<&'static str>, Error> {
 /// Deletes a rule; false when there was none.
 pub fn delete(store: &Store, id: &str) -> Result<bool, Error> {
     store.conn().execute("DELETE FROM trigger_seen WHERE rule = ?1", [id])?;
+    store.conn().execute("DELETE FROM trigger_recordings WHERE rule = ?1", [id])?;
     Ok(store.conn().execute("DELETE FROM trigger_rules WHERE id = ?1", [id])? > 0)
 }
 
@@ -146,7 +172,22 @@ fn parse((id, account, json, enabled): (String, String, String, bool)) -> Result
     Ok(Rule { id, account, enabled, ..rule })
 }
 
-fn validate(rule: &Rule) -> Result<(), Error> {
+/// The rule with `since_ms` set by the core, never the client: kept from the stored rule only when
+/// that was an enabled recording rule of the same account, otherwise now (spec 5.1).
+fn with_since(store: &Store, rule: &Rule) -> Result<Rule, Error> {
+    let mut rule = rule.clone();
+    if let Condition::Recording { since_ms, .. } = &mut rule.condition {
+        let kept = get(store, &rule.id)?.filter(|old| old.enabled && old.account == rule.account).and_then(|old| match old.condition {
+            Condition::Recording { since_ms, .. } => Some(since_ms),
+            _ => None,
+        });
+        *since_ms = kept
+            .unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX)));
+    }
+    Ok(rule)
+}
+
+fn validate(rule: &Rule, recordings_supported: bool) -> Result<(), Error> {
     let bad = |why: &str| Err(Error::BadConfig(format!("trigger rule: {why}")));
     if rule.id.is_empty() || rule.id.chars().count() > 64 || rule.id.chars().any(char::is_control) {
         return bad("the id must be 1 to 64 characters without control characters");
@@ -157,6 +198,17 @@ fn validate(rule: &Rule) -> Result<(), Error> {
     match &rule.condition {
         Condition::Conversation { id } if id.is_empty() => return bad("the conversation is missing"),
         Condition::From { senders } if senders.is_empty() || senders.iter().any(String::is_empty) => return bad("the senders are missing"),
+        Condition::Recording { .. } if !recordings_supported => {
+            return Err(Error::Account("not supported yet: local recording works on Windows only".into()));
+        }
+        Condition::Recording { min_minutes, .. } if *min_minutes > 60 => return bad("the shortest recording must be 0 to 60 minutes"),
+        Condition::Recording { failed: true, .. } if rule.account == permissions::LOCAL => {
+            return bad("audio recordings have no failed state to fire on");
+        }
+        // The reserved local account holds recordings only.
+        _ if rule.account == permissions::LOCAL && !matches!(rule.condition, Condition::Recording { .. }) => {
+            return bad("the local account takes only the recording condition");
+        }
         _ => {}
     }
     let spawn = match &rule.action {
@@ -305,6 +357,116 @@ mod tests {
         assert_eq!(put(&store, &in_c2).unwrap(), Some(AUTONOMOUS_WARNING));
         // Saved either way: the warning is for the window to show.
         assert_eq!(list(&store).unwrap().len(), 3);
+    }
+
+    fn recording(min_minutes: u8, failed: bool) -> Condition {
+        Condition::Recording { min_minutes, failed, since_ms: 0 }
+    }
+
+    fn since(store: &Store, id: &str) -> u64 {
+        match get(store, id).unwrap().unwrap().condition {
+            Condition::Recording { since_ms, .. } => since_ms,
+            other => panic!("not a recording rule: {other:?}"),
+        }
+    }
+
+    fn now_ms() -> u64 {
+        u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap()
+    }
+
+    fn pause() {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    #[test]
+    fn recording_rules_are_validated() {
+        let (_dir, store) = store();
+        let channel = || Action::Channel { fallback_spawn: None };
+        let rule = |account: &str, condition| Rule::new("r", account, condition, channel());
+        put_with(&store, &rule(permissions::LOCAL, recording(1, false)), true).unwrap();
+        put_with(&store, &rule("teams:a", recording(60, true)), true).unwrap();
+        put_with(&store, &rule("teams:a", recording(0, false)), true).unwrap();
+        assert!(put_with(&store, &rule(permissions::LOCAL, Condition::Direct), true).is_err());
+        assert!(put_with(&store, &rule(permissions::LOCAL, recording(1, true)), true).is_err());
+        assert!(put_with(&store, &rule("teams:a", recording(61, false)), true).is_err());
+        for condition in [recording(1, false), recording(1, true)] {
+            let err = put_with(&store, &rule("teams:a", condition), false).unwrap_err();
+            assert!(err.to_string().starts_with("not supported yet"), "{err}");
+        }
+        assert!(put_with(&store, &rule(permissions::LOCAL, recording(1, false)), false).is_err());
+        // A rule of another kind does not depend on the flag.
+        put_with(&store, &rule("teams:a", Condition::Direct), false).unwrap();
+    }
+
+    #[test]
+    fn since_is_set_by_the_core() {
+        let (_dir, store) = store();
+        let channel = || Action::Channel { fallback_spawn: None };
+        let rule = |account: &str, condition| Rule::new("r", account, condition, channel());
+        let save = |rule: &Rule| {
+            pause();
+            put_with(&store, rule, true).unwrap();
+        };
+        let before = now_ms();
+        let mut saved = rule("teams:a", Condition::Recording { min_minutes: 1, failed: false, since_ms: 5 });
+        save(&saved);
+        let first = since(&store, "r");
+        assert!(first >= before, "{first} < {before}");
+
+        // Saved again unchanged, whatever the client sends: kept.
+        saved.condition = Condition::Recording { min_minutes: 2, failed: true, since_ms: 7 };
+        save(&saved);
+        assert_eq!(since(&store, "r"), first);
+
+        // A new account moves it forward.
+        saved.account = "teams:b".into();
+        save(&saved);
+        let second = since(&store, "r");
+        assert!(second > first);
+
+        // So does turning the rule off and on again; only the second save counts.
+        saved.enabled = false;
+        save(&saved);
+        assert_eq!(since(&store, "r"), second);
+        saved.enabled = true;
+        save(&saved);
+        let third = since(&store, "r");
+        assert!(third > second);
+
+        // A rule that was not a recording one starts counting when it becomes one.
+        let direct = rule("teams:b", Condition::Direct);
+        save(&direct);
+        saved.condition = recording(1, false);
+        save(&saved);
+        assert!(since(&store, "r") > third);
+    }
+
+    #[test]
+    fn old_rule_json_reads_with_defaults() {
+        let (_dir, store) = store();
+        let json = r#"{"condition":{"type":"recording"},"action":{"type":"channel","fallback_spawn":null},"quiet_hours":null,"max_per_hour":6,"quiet_ms":60000,"max_delay_ms":300000}"#;
+        store.conn().execute("INSERT INTO trigger_rules (id, account, rule, enabled, created_ms) VALUES ('r', 'teams:a', ?1, 1, 0)", [json]).unwrap();
+        assert_eq!(get(&store, "r").unwrap().unwrap().condition, Condition::Recording { min_minutes: 1, failed: false, since_ms: 0 });
+    }
+
+    #[test]
+    fn deleting_a_rule_forgets_its_recordings() {
+        let (_dir, store) = store();
+        let rule = Rule::new("r", "teams:a", recording(1, false), Action::Channel { fallback_spawn: None });
+        put_with(&store, &rule, true).unwrap();
+        for id in ["r", "other"] {
+            store.conn().execute("INSERT INTO trigger_recordings (rule, recording, state, at_ms) VALUES (?1, 'x', 'done', 1)", [id]).unwrap();
+        }
+        assert!(delete(&store, "r").unwrap());
+        let left: Vec<String> = store
+            .conn()
+            .prepare("SELECT rule FROM trigger_recordings")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(left, ["other"]);
     }
 
     #[test]

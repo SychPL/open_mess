@@ -25,6 +25,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+/// Whether this system keeps call recordings (Windows only, like the recording tools).
+pub const SUPPORTED: bool = cfg!(windows);
+
 /// The tracks: what Teams plays, and the owner's microphone (4.2).
 pub const TRACKS: [&str; 2] = ["others.wav", "me.wav"];
 const META: &str = "meta.json";
