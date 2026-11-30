@@ -480,9 +480,10 @@ pub fn set_permissions(state: &UiState, account: &str, conversation: Option<Stri
     {
         return Err(i18n::pick("podaj identyfikator rozmowy", "enter a conversation id").into());
     }
-    let kept = conversation.is_none() && write == permissions::Write::Never && state.pending.keep_active(account).ok().flatten().is_some();
     permissions::set(&state.accounts.store(), account, conversation.as_deref(), read, write).map_err(text)?;
-    if kept {
+    // Also for a row past its until that the clock has not deleted yet: the module stops only an
+    // endpoint it published.
+    if conversation.is_none() && write == permissions::Write::Never {
         state.pending.keep_active_off(account);
     }
     Ok(())
