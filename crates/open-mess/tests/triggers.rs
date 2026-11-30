@@ -1,23 +1,29 @@
 //! The trigger engine: which messages fire a rule, batching, quiet hours and the hourly cap. The
 //! clock is tokio's paused one; deliveries go to a recorder instead of a session or a program.
+//! At the end, the sweep of finished call recordings, on the real clock: it starts real programs
+//! (tests/bin/record_run.rs).
 
 // Test helpers outside #[test] functions aren't covered by clippy.toml's test allowances.
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 mod common;
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::NaiveTime;
-use common::{Daemon, info};
+use common::{Daemon, finished, handled, info, now_ms};
 use open_mess::events::{self, Bus, Event};
-use open_mess::permissions::{self, Write};
+use open_mess::permissions::{self, LOCAL, Write};
+use open_mess::triggers::channel::Sessions;
 use open_mess::triggers::engine::{self, Batch, Delivery, DeliveryResult};
-use open_mess::triggers::rules::{self, Action, Condition, Rule};
-use open_mess::triggers::{Activity, Counters};
+use open_mess::triggers::recordings::{self, Sweep};
+use open_mess::triggers::rules::{self, Action, Condition, Rule, Spawn};
+use open_mess::triggers::{Activity, Counters, RuleCounters};
 use open_mess_host::{HostEvent, NewMessage};
+use serde_json::Value;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
@@ -547,4 +553,233 @@ async fn consumed_matches_received_after_drain() {
     assert_eq!(t.activity.open_batches.load(Ordering::SeqCst), 1);
     sleep(Duration::from_secs(60)).await;
     assert_eq!(t.calls().iter().map(|(_, batch, _)| batch.count).collect::<Vec<_>>(), [100]);
+}
+
+/// The test program, writing what it got to `out`, with `extra` arguments.
+fn program(out: &Path, extra: &[&str]) -> Spawn {
+    let mut args = vec![out.display().to_string()];
+    args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+    Spawn { program: PathBuf::from(env!("CARGO_BIN_EXE_open-mess-record-run")), args, working_dir: None }
+}
+
+/// A rule of the local (audio) recordings.
+fn audio_rule(action: Action) -> Rule {
+    Rule::new("r", LOCAL, Condition::Recording { min_minutes: 1, failed: false, since_ms: 0 }, action)
+}
+
+/// A daemon with `rules` saved and a sweep over its recordings, without channel sessions.
+async fn sweeping(rules: &[Rule]) -> (Daemon, Sweep) {
+    let d = common::daemon(&[]).await;
+    let store = common::store(d.dir.path());
+    for rule in rules {
+        rules::put_with(&store, rule, true).unwrap();
+    }
+    let sweep = common::sweep(&d, Sessions::default());
+    (d, sweep)
+}
+
+/// Waits up to 20 s of real time: the programs are real processes.
+async fn wait_for(what: &str, condition: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if condition() {
+            return;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// What the program got on stdin.
+fn got(out: &Path) -> Value {
+    let record: Value = serde_json::from_str(&std::fs::read_to_string(out).unwrap()).unwrap();
+    serde_json::from_str(record["stdin"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_done_recording_is_delivered_once() {
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("run.json");
+    let (d, sweep) = sweeping(&[audio_rule(Action::Spawn(program(&file, &[])))]).await;
+    let id = finished(&sweep, now_ms());
+    sweep.pass(now_ms()).await;
+    sweep.pass(now_ms()).await;
+    assert_eq!(sweep.counters.rule("r").delivered, 1);
+    assert_eq!(handled(d.dir.path(), "r"), [id.as_str()]);
+    wait_for("the run", || file.exists()).await;
+    let payload = got(&file);
+    assert_eq!(
+        (payload["rule"].as_str(), payload["kind"].as_str(), payload["recording"].as_str(), payload["source"].as_str()),
+        (Some("r"), Some("recording"), Some(id.as_str()), Some("audio"))
+    );
+    assert!(payload.get("untrusted").is_none());
+    // Once the program is done, still nothing more.
+    wait_for("the run to end", || sweep.runs.running() == 0).await;
+    sweep.pass(now_ms()).await;
+    assert_eq!((sweep.counters.rule("r").delivered, sweep.runs.running()), (1, 0));
+}
+
+#[tokio::test]
+async fn a_busy_program_delays_and_loses_nothing() {
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("run.json");
+    let (d, sweep) = sweeping(&[audio_rule(Action::Spawn(program(&file, &["--sleep", "2000"])))]).await;
+    let end = now_ms();
+    let (first, second) = (finished(&sweep, end), finished(&sweep, end + 1));
+    sweep.pass(now_ms()).await;
+    // The older one runs; the other waits on disk, not in the runs' queue.
+    assert_eq!(handled(d.dir.path(), "r"), [first.as_str()]);
+    assert_eq!((sweep.runs.running(), sweep.runs.queued()), (1, 0));
+    assert_eq!((sweep.counters.rule("r").delivered, sweep.counters.rule("r").waiting), (1, 1));
+    wait_for("the first run", || file.exists()).await;
+    assert_eq!(got(&file)["recording"], first.as_str());
+    wait_for("the first run to end", || sweep.runs.running() == 0).await;
+    // The daemon restarts before the next pass: a new sweep over the same store.
+    drop(sweep);
+    let sweep = common::sweep(&d, Sessions::default());
+    sweep.pass(now_ms()).await;
+    let mut both = vec![first, second.clone()];
+    both.sort();
+    assert_eq!(handled(d.dir.path(), "r"), both);
+    assert_eq!((sweep.counters.rule("r").delivered, sweep.counters.rule("r").waiting), (1, 0));
+    wait_for("the second run", || std::fs::read_to_string(&file).is_ok_and(|record| record.contains(&second))).await;
+}
+
+#[tokio::test]
+async fn a_missing_program_marks_nothing_and_counts_against_the_hour() {
+    let out = tempfile::tempdir().unwrap();
+    let moved = out.path().join("moved-away.exe");
+    std::fs::write(&moved, "").unwrap();
+    let mut rule = audio_rule(Action::Spawn(Spawn { program: moved.clone(), args: Vec::new(), working_dir: None }));
+    rule.max_per_hour = 2;
+    let (d, sweep) = sweeping(&[rule]).await;
+    // Moved after the rule was saved.
+    std::fs::remove_file(&moved).unwrap();
+    finished(&sweep, now_ms());
+    for expected in [1, 2, 2] {
+        sweep.pass(now_ms()).await;
+        assert_eq!(sweep.counters.rule("r").failed_to_start, expected);
+    }
+    assert!(handled(d.dir.path(), "r").is_empty());
+    assert_eq!((sweep.counters.rule("r").delivered, sweep.counters.rule("r").waiting), (0, 1));
+}
+
+#[tokio::test]
+async fn quiet_hours_the_cap_and_the_hold_only_delay() {
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("run.json");
+    let mut rule = audio_rule(Action::Spawn(program(&file, &[])));
+    // Quiet around the sweep's noon, and one delivery an hour.
+    let at = |hour| NaiveTime::from_hms_opt(hour, 0, 0).unwrap();
+    (rule.quiet_hours, rule.max_per_hour) = (Some((at(11), at(13))), 1);
+    let (d, sweep) = sweeping(&[rule.clone()]).await;
+    let first = finished(&sweep, now_ms());
+    let counters = || sweep.counters.rule("r");
+    // Held while a new version is checked.
+    sweep.activity.hold.send_replace(true);
+    sweep.pass(now_ms()).await;
+    assert_eq!(counters(), RuleCounters::default());
+    sweep.activity.hold.send_replace(false);
+    // Quiet hours.
+    sweep.pass(now_ms()).await;
+    assert_eq!((counters().delivered, counters().waiting), (0, 1));
+    assert!(handled(d.dir.path(), "r").is_empty());
+    rule.quiet_hours = None;
+    rules::put_with(&common::store(d.dir.path()), &rule, true).unwrap();
+    sweep.pass(now_ms()).await;
+    assert_eq!(handled(d.dir.path(), "r"), [first]);
+    // The hourly cap: the next one waits for the hour to pass.
+    wait_for("the run to end", || sweep.runs.running() == 0).await;
+    let second = finished(&sweep, now_ms());
+    sweep.pass(now_ms()).await;
+    assert_eq!((counters().delivered, counters().waiting), (1, 1));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    tokio::time::resume();
+    sweep.pass(now_ms()).await;
+    assert_eq!((counters().delivered, counters().waiting), (2, 0));
+    assert!(handled(d.dir.path(), "r").contains(&second));
+}
+
+#[tokio::test]
+async fn nothing_goes_out_while_module_writes_are_blocked() {
+    let out = tempfile::tempdir().unwrap();
+    let (d, sweep) = sweeping(&[audio_rule(Action::Spawn(program(&out.path().join("run.json"), &[])))]).await;
+    let id = finished(&sweep, now_ms());
+    // An update's phase A, or a scan of the modules folder.
+    let block = d.accounts.module_writes().block();
+    sweep.pass(now_ms()).await;
+    assert_eq!((sweep.counters.rule("r").delivered, sweep.runs.running()), (0, 0));
+    assert!(handled(d.dir.path(), "r").is_empty());
+    drop(block);
+    sweep.pass(now_ms()).await;
+    assert_eq!(handled(d.dir.path(), "r"), [id]);
+}
+
+#[tokio::test]
+async fn an_unreadable_recording_waits_for_the_permission() {
+    let out = tempfile::tempdir().unwrap();
+    let (d, sweep) = sweeping(&[audio_rule(Action::Spawn(program(&out.path().join("run.json"), &[])))]).await;
+    let store = common::store(d.dir.path());
+    permissions::set(&store, LOCAL, None, false, Write::Confirm).unwrap();
+    let id = finished(&sweep, now_ms());
+    sweep.pass(now_ms()).await;
+    assert_eq!((sweep.counters.rule("r").delivered, sweep.counters.rule("r").waiting), (0, 0));
+    assert!(handled(d.dir.path(), "r").is_empty());
+    permissions::set(&store, LOCAL, None, true, Write::Confirm).unwrap();
+    sweep.pass(now_ms()).await;
+    assert_eq!(handled(d.dir.path(), "r"), [id]);
+}
+
+#[tokio::test]
+async fn a_damaged_meta_stops_nothing() {
+    let out = tempfile::tempdir().unwrap();
+    let (d, sweep) = sweeping(&[audio_rule(Action::Spawn(program(&out.path().join("run.json"), &[])))]).await;
+    let damaged = sweep.recordings.dir().join("0".repeat(32));
+    std::fs::create_dir_all(&damaged).unwrap();
+    std::fs::write(damaged.join("meta.json"), "{not json").unwrap();
+    let good = finished(&sweep, now_ms());
+    sweep.pass(now_ms()).await;
+    assert_eq!(handled(d.dir.path(), "r"), [good]);
+    assert_eq!(sweep.counters.rule("r").delivered, 1);
+}
+
+#[tokio::test]
+async fn no_session_and_no_program_marks_nothing() {
+    let (d, sweep) = sweeping(&[audio_rule(Action::Channel { fallback_spawn: None })]).await;
+    finished(&sweep, now_ms());
+    sweep.pass(now_ms()).await;
+    let counters = sweep.counters.rule("r");
+    assert_eq!((counters.delivered, counters.dropped_no_session, counters.waiting), (0, 1, 1));
+    assert!(handled(d.dir.path(), "r").is_empty());
+}
+
+#[tokio::test]
+async fn an_existing_rule_is_ignored_where_recordings_are_not_supported() {
+    // Saved where recordings are kept, then the data folder moved to a system without them.
+    let (d, mut sweep) = sweeping(&[audio_rule(Action::Channel { fallback_spawn: None })]).await;
+    sweep.supported = false;
+    finished(&sweep, now_ms());
+    sweep.pass(now_ms()).await;
+    assert_eq!(sweep.counters.rule("r"), RuleCounters::default());
+    assert!(handled(d.dir.path(), "r").is_empty());
+}
+
+#[tokio::test]
+async fn the_bus_counters_stay_equal() {
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("run.json");
+    let (d, sweep) = sweeping(&[audio_rule(Action::Spawn(program(&file, &["--sleep", "1000"])))]).await;
+    sweep.runs.on_finished(Arc::clone(&sweep.nudge));
+    let end = now_ms();
+    finished(&sweep, end);
+    finished(&sweep, end + 1);
+    let (counters, activity, nudge) = (sweep.counters.clone(), Arc::clone(&sweep.activity), Arc::clone(&sweep.nudge));
+    let _sweeping = recordings::spawn(sweep);
+    nudge.notify_one();
+    // The second waits for the first program, whose end wakes the sweep long before its
+    // five-minute scan.
+    wait_for("both runs", || counters.rule("r").delivered == 2).await;
+    assert_eq!(handled(d.dir.path(), "r").len(), 2);
+    // The sweep is no event of the bus: an update waiting for the bus to drain is not held up.
+    assert_eq!(activity.received.load(Ordering::SeqCst), activity.consumed.load(Ordering::SeqCst));
 }

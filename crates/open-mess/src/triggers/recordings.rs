@@ -1,17 +1,32 @@
-//! Which finished call recordings a `recording` rule still has to deliver, and what it delivers
-//! (spec 2026-11-27-recording-trigger, 5.1-5.4). Pure decisions and small store functions; the
-//! sweep that calls them lives in the engine.
+//! Which finished call recordings a `recording` rule still has to deliver, what it delivers, and
+//! the sweep that delivers them (spec 2026-11-27-recording-trigger, 5.1-5.5). The truth is on
+//! disk, the recordings and the table of handled ones, not in an event: quiet hours, the hourly
+//! cap, a busy program, an update and a stopped daemon delay a delivery and never drop it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
-use serde_json::{Value, json};
+use chrono::NaiveTime;
+use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, MissedTickBehavior};
 
-use super::rules::{Condition, Rule};
+use super::channel::Sessions;
+use super::engine::{self, Delivering, HOUR};
+use super::rules::{self, Action, Condition, Rule};
+use super::spawn::{self, Runs, Start};
+use super::{Activity, Counters};
+use crate::accounts::Accounts;
 use crate::pending;
 use crate::permissions::LOCAL;
-use crate::recording::{Entry, Meta, Reason, Source, State};
+use crate::recording::{Entry, Meta, Reason, Recordings, Source, State};
 use crate::store::Store;
+use crate::tools;
 
+/// How often the sweep scans without a nudge (5.3).
+pub const SCAN_EVERY: Duration = Duration::from_secs(5 * 60);
 /// A recording is tried for this long after it ended (5.3).
 pub const TRY_FOR_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// Handled rows are kept longer than [`TRY_FOR_MS`], so a recording is never delivered twice.
@@ -20,7 +35,6 @@ const KEEP_MARKS_MS: u64 = 8 * 24 * 60 * 60 * 1000;
 const MAX_OVERLAPPING: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // used by the sweep (next commit)
 pub(crate) enum Ready {
     No,
     /// A finished recording shorter than the rule's `min_minutes`: handled, not delivered.
@@ -30,7 +44,6 @@ pub(crate) enum Ready {
 
 /// Whether `rule` has to deliver `entry` now (5.1-5.3). Whether it was delivered already is the
 /// caller's business ([`handled`]), not the clock's.
-#[allow(dead_code)] // used by the sweep (next commit)
 pub(crate) fn ready(rule: &Rule, entry: &Entry, now_ms: u64) -> Ready {
     let Condition::Recording { min_minutes, failed, since_ms } = &rule.condition else { return Ready::No };
     let meta = &entry.meta;
@@ -55,7 +68,6 @@ pub(crate) fn ready(rule: &Rule, entry: &Entry, now_ms: u64) -> Ready {
 
 /// What a `recording` rule delivers for `entry` (5.4): metadata only, no text of the call.
 /// `all` is the whole archive and `readable` the agent's right to read one of its recordings.
-#[allow(dead_code)] // used by the sweep (next commit)
 pub(crate) fn payload(rule: &str, entry: &Entry, all: &[Entry], readable: &dyn Fn(&Meta) -> bool) -> Value {
     let time = |ms: u64| pending::time(i64::try_from(ms).unwrap_or(i64::MAX));
     let meta = &entry.meta;
@@ -93,7 +105,6 @@ pub(crate) fn payload(rule: &str, entry: &Entry, all: &[Entry], readable: &dyn F
 }
 
 /// The (recording, state) pairs `rule` has handled.
-#[allow(dead_code)] // used by the sweep (next commit)
 pub(crate) fn handled(store: &Store, rule: &str) -> Result<HashSet<(String, String)>, rusqlite::Error> {
     let conn = store.conn();
     let mut statement = conn.prepare("SELECT recording, state FROM trigger_recordings WHERE rule = ?1")?;
@@ -101,7 +112,6 @@ pub(crate) fn handled(store: &Store, rule: &str) -> Result<HashSet<(String, Stri
 }
 
 /// Keeps `recording` in `state` as handled by `rule`; marking twice is fine.
-#[allow(dead_code)] // used by the sweep (next commit)
 pub(crate) fn mark(store: &Store, rule: &str, recording: &str, state: State, now_ms: u64) -> Result<(), rusqlite::Error> {
     store.conn().execute(
         "INSERT OR REPLACE INTO trigger_recordings (rule, recording, state, at_ms) VALUES (?1, ?2, ?3, ?4)",
@@ -111,11 +121,223 @@ pub(crate) fn mark(store: &Store, rule: &str, recording: &str, state: State, now
 }
 
 /// Forgets the handled recordings older than [`KEEP_MARKS_MS`].
-#[allow(dead_code)] // used by the sweep (next commit)
 pub(crate) fn forget_old(store: &Store, now_ms: u64) -> Result<(), rusqlite::Error> {
     let cutoff = i64::try_from(now_ms.saturating_sub(KEEP_MARKS_MS)).unwrap_or(i64::MAX);
     store.conn().execute("DELETE FROM trigger_recordings WHERE at_ms < ?1", [cutoff])?;
     Ok(())
+}
+
+/// Delivers each finished recording once to every recording rule waiting for it.
+pub struct Sweep {
+    pub accounts: Arc<Accounts>,
+    pub recordings: Recordings,
+    pub sessions: Sessions,
+    pub runs: Arc<Runs>,
+    pub counters: Counters,
+    pub activity: Arc<Activity>,
+    /// Wakes the sweep before its scan is due: a recording finished, or a rule's program ended.
+    pub nudge: Arc<Notify>,
+    /// The local time of day, for quiet hours.
+    pub local_time: fn() -> NaiveTime,
+    /// Whether this system keeps recordings (`recording::SUPPORTED`); where it does not, every
+    /// recording rule is left alone (5.1).
+    pub supported: bool,
+    /// When each rule's deliveries and failed starts of the last hour were, by rule id; empty at
+    /// start, and a restart empties it.
+    pub sent: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+/// How one delivery ended.
+enum Outcome {
+    Delivered,
+    /// The rule, the recording or the read permission changed since the pass chose it: nothing
+    /// went out, nothing is marked.
+    Gone,
+    NoSession,
+    /// The rule's program runs, or as many programs as may.
+    Busy,
+    Failed,
+}
+
+/// Sweeps at once, on every nudge and every [`SCAN_EVERY`], one pass at a time; a nudge during a
+/// pass brings another pass right after it.
+pub fn spawn(sweep: Sweep) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(SCAN_EVERY);
+        every.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = every.tick() => {}
+                () = sweep.nudge.notified() => {}
+            }
+            sweep.pass(engine::now_ms()).await;
+        }
+    })
+}
+
+impl Sweep {
+    /// One scan: every enabled recording rule delivers what it has waiting, oldest first, until
+    /// its first obstacle.
+    pub async fn pass(&self, now_ms: u64) {
+        if !self.supported || *self.activity.hold.borrow() {
+            return;
+        }
+        let recordings = self.recordings.clone();
+        let Ok(mut all) = tokio::task::spawn_blocking(move || recordings.list()).await else { return };
+        all.sort_by(|a, b| a.meta.end_ms.cmp(&b.meta.end_ms).then_with(|| a.id.cmp(&b.id)));
+        let rules = {
+            let store = self.accounts.store();
+            // ponytail: a failed delete is tried again in the next pass.
+            let _ = forget_old(&store, now_ms);
+            rules::list(&store)
+        };
+        let Ok(rules) = rules else { return };
+        let mut delivered = 0u64;
+        for rule in rules.iter().filter(|rule| rule.enabled && matches!(rule.condition, Condition::Recording { .. })) {
+            if !self.sweep_rule(rule, &all, now_ms, &mut delivered).await {
+                break;
+            }
+        }
+        if delivered > 0 {
+            tracing::info!(target: "open_mess::triggers", delivered, "recordings delivered");
+        }
+    }
+
+    /// Delivers what `rule` has waiting in `all`, oldest first, until the first obstacle, and
+    /// counts what is left. False when nothing may go out now at all: an update or a scan of the
+    /// modules holds the module writes.
+    async fn sweep_rule(&self, rule: &Rule, all: &[Entry], now_ms: u64, delivered: &mut u64) -> bool {
+        let Ok(handled) = handled(&self.accounts.store(), &rule.id) else { return true };
+        let (mut waiting, mut stopped, mut go_on) = (0u64, false, true);
+        for entry in all {
+            let ready = ready(rule, entry, now_ms);
+            if ready == Ready::No || handled.contains(&(entry.id.clone(), entry.meta.state.name().to_owned())) {
+                continue;
+            }
+            if ready == Ready::TooShort {
+                if mark(&self.accounts.store(), &rule.id, &entry.id, entry.meta.state, now_ms).is_ok() {
+                    self.counters.count(&rule.id, |counters| &mut counters.skipped_short);
+                }
+                continue;
+            }
+            // Not marked: it fires once the agent may read it.
+            if !self.readable(&entry.meta) {
+                continue;
+            }
+            if stopped || engine::in_quiet_hours(rule.quiet_hours, (self.local_time)()) || !self.room(rule) {
+                (stopped, waiting) = (true, waiting + 1);
+                continue;
+            }
+            // Held until the process started and the recording is marked, so an update's phase A
+            // waits for it; while an update or a scan of the modules holds the block, nothing goes
+            // out and nothing is marked.
+            let Some(_write) = self.accounts.module_writes().start() else {
+                (stopped, go_on, waiting) = (true, false, waiting + 1);
+                continue;
+            };
+            let _delivering = Delivering::new(&self.activity);
+            let waits = match self.deliver(rule, entry, now_ms).await {
+                Outcome::Delivered => {
+                    // ponytail: a failed mark delivers it again in the next pass; at least once.
+                    let _ = mark(&self.accounts.store(), &rule.id, &entry.id, entry.meta.state, now_ms);
+                    self.counters.count(&rule.id, |counters| &mut counters.delivered);
+                    self.took_place(&rule.id);
+                    *delivered += 1;
+                    false
+                }
+                Outcome::Gone => false,
+                Outcome::Busy => true,
+                Outcome::Failed => {
+                    tracing::warn!(target: "open_mess::triggers", "a recording rule's program could not be started");
+                    self.counters.count(&rule.id, |counters| &mut counters.failed_to_start);
+                    // So a rule whose program was moved tries at most its hourly number of times.
+                    self.took_place(&rule.id);
+                    true
+                }
+                Outcome::NoSession => {
+                    self.counters.count(&rule.id, |counters| &mut counters.dropped_no_session);
+                    true
+                }
+            };
+            if waits {
+                (stopped, waiting) = (true, waiting + 1);
+            }
+        }
+        self.counters.set_waiting(&rule.id, waiting);
+        go_on
+    }
+
+    /// Delivers `entry` of `rule`: a notification into the most recently active session, or else
+    /// the rule's program, started now or not at all. Either is checked again right before it.
+    async fn deliver(&self, rule: &Rule, entry: &Entry, now_ms: u64) -> Outcome {
+        let program = match &rule.action {
+            Action::Spawn(program) => program,
+            Action::Channel { fallback_spawn } => {
+                // Made once a session answered its ping, which can take seconds.
+                let params = move || async move { self.fresh(rule, entry, now_ms).await.map(|payload| notification(&payload)) };
+                match self.sessions.notify_with(params).await {
+                    Some(true) => return Outcome::Delivered,
+                    Some(false) => {}
+                    None => return Outcome::Gone,
+                }
+                // No session took it: the rule's program instead, if it has one (spec 8.7).
+                let Some(program) = fallback_spawn else { return Outcome::NoSession };
+                program
+            }
+        };
+        let Some(payload) = self.fresh(rule, entry, now_ms).await else { return Outcome::Gone };
+        match spawn::start_now(&self.runs, &rule.id, program, serde_json::to_vec(&payload).unwrap_or_default()).await {
+            Start::Started => Outcome::Delivered,
+            Start::Busy => Outcome::Busy,
+            Start::Failed => Outcome::Failed,
+        }
+    }
+
+    /// The payload of `entry`, if it may still go out right now (5.3): the rule, read again, is
+    /// enabled and still wants it, and the recording's `meta.json`, read again, is still there, in
+    /// the state the pass chose, and readable. Built from a fresh list, so `overlapping` names
+    /// only what is ready and readable now.
+    async fn fresh(&self, rule: &Rule, entry: &Entry, now_ms: u64) -> Option<Value> {
+        let current = rules::get(&self.accounts.store(), &rule.id).ok()??;
+        let (recordings, id) = (self.recordings.clone(), entry.id.clone());
+        let (meta, all) = tokio::task::spawn_blocking(move || (recordings.meta(&id), recordings.list())).await.ok()?;
+        let entry = Entry { id: entry.id.clone(), meta: meta.ok().filter(|meta| meta.state == entry.meta.state)? };
+        let wanted = current.enabled && ready(&current, &entry, now_ms) == Ready::Yes && self.readable(&entry.meta);
+        wanted.then(|| payload(&current.id, &entry, &all, &|meta| self.readable(meta)))
+    }
+
+    fn readable(&self, meta: &Meta) -> bool {
+        tools::recording_readable(&self.accounts, Some(meta)).unwrap_or(false)
+    }
+
+    /// Whether `rule` may deliver once more within the hour, counted as the engine's `flush`
+    /// counts it.
+    fn room(&self, rule: &Rule) -> bool {
+        let now = Instant::now();
+        let mut sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
+        let sent = sent.entry(rule.id.clone()).or_default();
+        while sent.front().is_some_and(|at| now.duration_since(*at) >= HOUR) {
+            sent.pop_front();
+        }
+        sent.len() < usize::try_from(rule.max_per_hour).unwrap_or(usize::MAX)
+    }
+
+    fn took_place(&self, rule: &str) {
+        self.sent.lock().unwrap_or_else(PoisonError::into_inner).entry(rule.to_owned()).or_default().push_back(Instant::now());
+    }
+}
+
+/// What a session gets (5.4): the payload as the body, and as the tag's attributes its kind, and
+/// its account and conversation only when it has them.
+fn notification(payload: &Value) -> Value {
+    let mut meta = Map::new();
+    meta.insert("kind".into(), "recording".into());
+    for key in ["account", "conversation"] {
+        if let Some(value) = payload.get(key).and_then(Value::as_str) {
+            meta.insert(key.into(), value.into());
+        }
+    }
+    json!({"content": serde_json::to_string_pretty(payload).unwrap_or_default(), "meta": meta})
 }
 
 #[cfg(test)]
@@ -124,6 +346,7 @@ mod tests {
     use crate::recording::{Meta, Reason, Source, State};
     use crate::store::Store;
     use crate::triggers::rules::{Action, Condition, Rule};
+    use crate::triggers::spawn;
 
     const NOW: u64 = 10_000_000_000;
     const MIN: u64 = 60_000;
@@ -266,6 +489,74 @@ mod tests {
         // The "refused" entry is the only audio one that starts at 1_000 and is done.
         let json = payload("r", &this, &all, &|meta| !(meta.source == Source::Audio && meta.start_ms == 1_000 && meta.state == State::Done));
         assert_eq!(json["overlapping"], serde_json::json!(["a5", "a4", "a3", "a2", "a1"]));
+    }
+
+    /// A sweep over `dir` with an empty accounts table and no modules.
+    async fn sweep(dir: &std::path::Path) -> Sweep {
+        use open_mess_host::ip_policy::AddressPolicy;
+        use open_mess_host::{Engine, ModuleContext, Net, SignInPrompts};
+        use tokio::sync::mpsc;
+        let store = Store::open(&dir.join("state.sqlite3")).unwrap();
+        let data_dir = dir.to_path_buf();
+        let ctx = move |_: &str| ModuleContext {
+            data_dir: data_dir.clone(),
+            events: mpsc::channel(1).0,
+            net: Net::new(AddressPolicy::Strict),
+            sign_in: SignInPrompts::new(mpsc::channel(1).0),
+        };
+        let modules = crate::modules::Modules::scan(&store, &Engine::new().unwrap(), &dir.join("modules"), ctx).await.unwrap();
+        let accounts = Arc::new(Accounts::new(store, modules, dir.to_path_buf(), keyring_core::mock::Store::new().unwrap()));
+        Sweep {
+            accounts,
+            recordings: Recordings::new(dir),
+            sessions: Sessions::default(),
+            runs: Runs::new(dir.join("runs"), spawn::RUN_TIMEOUT, Counters::default()),
+            counters: Counters::default(),
+            activity: Arc::default(),
+            nudge: Arc::default(),
+            local_time: || NaiveTime::MIN,
+            supported: true,
+            sent: Mutex::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recording_deleted_or_changed_before_delivery_is_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let sweep = sweep(dir.path()).await;
+        let mut rule = rule(LOCAL, 1, false, 0);
+        let save = |rule: &Rule| crate::triggers::rules::put_with(&sweep.accounts.store(), rule, true).unwrap();
+        save(&rule);
+        let now = crate::triggers::engine::now_ms();
+        let meta = Meta { state: State::Done, start_ms: now - 10 * MIN, end_ms: Some(now), ..Meta::default() };
+        // As the pass listed them.
+        let listed = |id: String| Entry { id, meta: meta.clone() };
+        let (one, other) = (listed(sweep.recordings.create_with(&meta).unwrap()), listed(sweep.recordings.create_with(&meta).unwrap()));
+        let recording = async |entry: &Entry| sweep.fresh(&rule, entry, now).await.map(|payload| payload["recording"].clone());
+        assert_eq!(recording(&one).await, Some(serde_json::json!(one.id)));
+
+        // Its state changed since the pass listed it (failed, then "Ponów"): not the event the pass chose.
+        sweep.recordings.set_meta(&one.id, &Meta { state: State::Waiting, ..meta.clone() }).unwrap();
+        assert_eq!(recording(&one).await, None);
+        sweep.recordings.set_meta(&one.id, &meta).unwrap();
+        assert!(recording(&one).await.is_some());
+
+        // The read permission taken away.
+        let read = |read| crate::permissions::set(&sweep.accounts.store(), LOCAL, None, read, crate::permissions::Write::Confirm).unwrap();
+        read(false);
+        assert_eq!(recording(&one).await, None);
+        read(true);
+        assert!(recording(&one).await.is_some());
+
+        // Deleted in the window.
+        sweep.recordings.delete(&one.id).unwrap();
+        assert_eq!(recording(&one).await, None);
+
+        // The rule turned off (turned on again, it waits only for recordings that end from then on).
+        assert!(recording(&other).await.is_some());
+        rule.enabled = false;
+        save(&rule);
+        assert!(sweep.fresh(&rule, &other, now).await.is_none());
     }
 
     #[test]

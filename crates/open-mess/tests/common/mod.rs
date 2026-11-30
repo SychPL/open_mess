@@ -5,16 +5,21 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing, dead_code)]
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::NaiveTime;
 use keyring_core::api::CredentialStore;
 use open_mess::accounts::Accounts;
 use open_mess::i18n;
 use open_mess::modules::{self, Modules};
-use open_mess::recording::Recordings;
+use open_mess::recording::{Meta, Recordings, State};
 use open_mess::store::Store;
 use open_mess::tools::Registry;
+use open_mess::triggers::Counters;
+use open_mess::triggers::channel::Sessions;
+use open_mess::triggers::recordings::Sweep;
+use open_mess::triggers::spawn::{RUN_TIMEOUT, Runs};
 use open_mess::ui::sign_in::SignIns;
 use open_mess::ui::sign_in_page;
 use open_mess_host::ip_policy::AddressPolicy;
@@ -175,4 +180,41 @@ pub const ECHO: (&str, &str) = ("echo.wasm", "open_mess_test_echo");
 
 pub fn info(id: &str) -> AccountInfo {
     AccountInfo { id: id.into(), display_name: format!("User {id}") }
+}
+
+pub fn now_ms() -> u64 {
+    u64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()).unwrap()
+}
+
+fn noon() -> NaiveTime {
+    NaiveTime::from_hms_opt(12, 0, 0).unwrap()
+}
+
+/// A sweep of the daemon's recordings for its recording rules, notifying `sessions`, with runs of
+/// its own; its local time is always noon.
+pub fn sweep(d: &Daemon, sessions: Sessions) -> Sweep {
+    Sweep {
+        accounts: Arc::clone(&d.accounts),
+        recordings: Recordings::new(&d.dir.path().join("local")),
+        sessions,
+        runs: Runs::new(d.dir.path().join("runs"), RUN_TIMEOUT, Counters::default()),
+        counters: Counters::default(),
+        activity: Arc::default(),
+        nudge: Arc::default(),
+        local_time: noon,
+        supported: true,
+        sent: Mutex::default(),
+    }
+}
+
+/// An audio recording, done, five minutes long, that ended at `end_ms`; returns its id.
+pub fn finished(sweep: &Sweep, end_ms: u64) -> String {
+    sweep.recordings.create_with(&Meta { state: State::Done, start_ms: end_ms - 300_000, end_ms: Some(end_ms), ..Meta::default() }).unwrap()
+}
+
+/// The recordings `rule` has handled, by id.
+pub fn handled(data_dir: &Path, rule: &str) -> Vec<String> {
+    let db = rusqlite::Connection::open(data_dir.join("state.sqlite3")).unwrap();
+    let mut statement = db.prepare("SELECT recording FROM trigger_recordings WHERE rule = ?1 ORDER BY recording").unwrap();
+    statement.query_map([rule], |row| row.get(0)).unwrap().map(Result::unwrap).collect()
 }

@@ -51,7 +51,7 @@ pub const SEEN_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub const MAX_SEEN: i64 = 50_000;
 /// Forgetting runs when a batch goes out, and after this many messages remembered.
 const PRUNE_EVERY: usize = 1000;
-const HOUR: Duration = Duration::from_secs(60 * 60);
+pub(super) const HOUR: Duration = Duration::from_secs(60 * 60);
 
 /// The messages of one rule in one conversation, delivered together.
 #[derive(Clone)]
@@ -389,10 +389,10 @@ impl<D: Delivery> Engine<D> {
 }
 
 /// A batch handed to its action, counted from the engine letting it go until the action returns.
-struct Delivering(Arc<Activity>);
+pub(super) struct Delivering(Arc<Activity>);
 
 impl Delivering {
-    fn new(activity: &Arc<Activity>) -> Delivering {
+    pub(super) fn new(activity: &Arc<Activity>) -> Delivering {
         activity.delivering.fetch_add(1, Ordering::SeqCst);
         Delivering(Arc::clone(activity))
     }
@@ -460,7 +460,7 @@ fn forget_old(store: &Store) -> Result<(), rusqlite::Error> {
 }
 
 /// Whether `now` falls in the quiet hours; a window that starts later than it ends wraps midnight.
-fn in_quiet_hours(hours: Option<(NaiveTime, NaiveTime)>, now: NaiveTime) -> bool {
+pub(super) fn in_quiet_hours(hours: Option<(NaiveTime, NaiveTime)>, now: NaiveTime) -> bool {
     match hours {
         Some((start, end)) if start <= end => start <= now && now < end,
         Some((start, end)) => start <= now || now < end,

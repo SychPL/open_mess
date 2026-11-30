@@ -11,14 +11,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use common::info;
+use common::{finished, handled, info, now_ms};
 use open_mess::bridge::{self, Locate, UNAVAILABLE};
 use open_mess::events::{Bus, Event};
 use open_mess::instance::InstanceLock;
+use open_mess::permissions::{self, LOCAL, Write};
 use open_mess::tools::Registry;
 use open_mess::tools::shared::UNTRUSTED_NOTICE;
 use open_mess::triggers::channel::{self, Sessions};
 use open_mess::triggers::engine::{self, Batch, BatchedMessage, Delivery, DeliveryResult};
+use open_mess::triggers::recordings::{self, Sweep};
 use open_mess::triggers::rules::{self, Action, Condition, Rule, Spawn};
 use open_mess::triggers::spawn::{self, Runs};
 use open_mess::triggers::{Actions, Counters};
@@ -32,7 +34,7 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::{ClientHandler, ClientLifecycleMode, ClientServiceExt, RoleClient, ServiceExt};
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 const TOKEN: &str = "t0ken";
 
@@ -377,6 +379,159 @@ impl ClientHandler for Stalling {
     async fn on_custom_notification(&self, notification: CustomNotification, _context: NotificationContext<RoleClient>) {
         let _ = self.got.send(notification.params.unwrap_or_default());
     }
+}
+
+fn connect_with<H: ClientHandler>(port: u16, handler: H) -> impl Future<Output = RunningService<RoleClient, H>> {
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(format!("http://127.0.0.1:{port}/mcp")).auth_header(TOKEN),
+    );
+    async move { handler.serve(transport).await.unwrap() }
+}
+
+/// A daemon's accounts with a rule of the local recordings, and a sweep over its recordings that
+/// notifies `sessions`.
+async fn sweeping(sessions: &Sessions) -> (common::Daemon, Sweep) {
+    let d = common::daemon(&[]).await;
+    let rule = Rule::new("r", LOCAL, Condition::Recording { min_minutes: 1, failed: false, since_ms: 0 }, Action::Channel { fallback_spawn: None });
+    rules::put_with(&common::store(d.dir.path()), &rule, true).unwrap();
+    let sweep = common::sweep(&d, sessions.clone());
+    (d, sweep)
+}
+
+#[tokio::test]
+async fn a_session_gets_the_recording_once() {
+    let (port, registry, _stop) = daemon().await;
+    let (d, sweep) = sweeping(registry.channel_sessions()).await;
+    let id = finished(&sweep, now_ms());
+    // No session yet: the recording waits.
+    sweep.pass(now_ms()).await;
+    assert_eq!((sweep.counters.rule("r").dropped_no_session, sweep.counters.rule("r").waiting), (1, 1));
+    assert!(handled(d.dir.path(), "r").is_empty());
+    let (_session, mut got) = connect(port, true).await;
+    wait_for("the channel session", || registry.channel_sessions().len() == 1).await;
+    sweep.pass(now_ms()).await;
+    let notifications = received(&mut got).await;
+    assert_eq!(notifications.len(), 1);
+    // An audio recording has no account nor conversation: no attribute for them, not an empty one.
+    assert_eq!(notifications[0]["meta"], json!({"kind": "recording"}));
+    let content: Value = serde_json::from_str(notifications[0]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        (content["rule"].as_str(), content["kind"].as_str(), content["recording"].as_str()),
+        (Some("r"), Some("recording"), Some(id.as_str()))
+    );
+    assert!(content["account"].is_null() && content.get("untrusted").is_none());
+    assert_eq!(handled(d.dir.path(), "r"), [id]);
+    sweep.pass(now_ms()).await;
+    assert_eq!(sweep.counters.rule("r").delivered, 1);
+    assert!(received(&mut got).await.is_empty());
+}
+
+/// A channel session that says when it is pinged, and answers once the test lets it.
+struct Gated {
+    pinged: mpsc::UnboundedSender<()>,
+    answer: Arc<Notify>,
+    got: mpsc::UnboundedSender<Value>,
+}
+
+impl ClientHandler for Gated {
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::new(ClientCapabilities::builder().enable_experimental_with(channel::capability()).build(), Implementation::new("gated", "0"))
+    }
+
+    async fn ping(&self, _context: RequestContext<RoleClient>) -> Result<(), ErrorData> {
+        let _ = self.pinged.send(());
+        self.answer.notified().await;
+        Ok(())
+    }
+
+    async fn on_custom_notification(&self, notification: CustomNotification, _context: NotificationContext<RoleClient>) {
+        let _ = self.got.send(notification.params.unwrap_or_default());
+    }
+}
+
+#[tokio::test]
+async fn a_recording_is_checked_again_once_the_session_answers() {
+    let (port, registry, _stop) = daemon().await;
+    let ((pinged_tx, mut pinged), (got_tx, mut got), answer) = (mpsc::unbounded_channel(), mpsc::unbounded_channel(), Arc::new(Notify::new()));
+    let _session = connect_with(port, Gated { pinged: pinged_tx, answer: Arc::clone(&answer), got: got_tx }).await;
+    wait_for("the channel session", || registry.channel_sessions().len() == 1).await;
+    let (d, sweep) = sweeping(registry.channel_sessions()).await;
+    let id = finished(&sweep, now_ms());
+    let sweep = Arc::new(sweep);
+    let store = common::store(d.dir.path());
+    // The read permission is taken away while the session takes its time to answer the ping.
+    let pass = tokio::spawn({
+        let sweep = Arc::clone(&sweep);
+        async move { sweep.pass(now_ms()).await }
+    });
+    pinged.recv().await.unwrap();
+    permissions::set(&store, LOCAL, None, false, Write::Confirm).unwrap();
+    answer.notify_one();
+    pass.await.unwrap();
+    let counters = sweep.counters.rule("r");
+    assert_eq!((counters.delivered, counters.dropped_no_session), (0, 0));
+    assert!(handled(d.dir.path(), "r").is_empty());
+    // Given back, the recording goes out with the next pass.
+    permissions::set(&store, LOCAL, None, true, Write::Confirm).unwrap();
+    answer.notify_one();
+    sweep.pass(now_ms()).await;
+    let notifications = received(&mut got).await;
+    assert_eq!(notifications.len(), 1);
+    let content: Value = serde_json::from_str(notifications[0]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["recording"], id.as_str());
+}
+
+/// Where the engine hands the message batches in the next test.
+struct Batches(mpsc::UnboundedSender<Batch>);
+
+impl Delivery for Batches {
+    async fn deliver(&self, _rule: Rule, batch: Batch) -> DeliveryResult {
+        let _ = self.0.send(batch);
+        DeliveryResult::Delivered
+    }
+}
+
+#[tokio::test]
+async fn a_slow_pass_does_not_hold_message_batches() {
+    let (port, registry, _stop) = daemon().await;
+    // Sessions that never answer a ping in time: the sweep's notification waits 2 s for each.
+    let stalled = Arc::new(AtomicBool::new(true));
+    let mut sessions = Vec::new();
+    for _ in 0..4 {
+        sessions.push(connect_with(port, Stalling { stalled: Arc::clone(&stalled), got: mpsc::unbounded_channel().0 }).await);
+    }
+    wait_for("the stalled sessions", || registry.channel_sessions().len() == 4).await;
+    let (d, sweep) = sweeping(registry.channel_sessions()).await;
+    d.accounts.add("test-echo", info("a")).unwrap();
+    let mut direct = Rule::new("m", "test-echo:a", Condition::Direct, Action::Channel { fallback_spawn: None });
+    (direct.quiet_ms, direct.max_delay_ms) = (5_000, 5_000);
+    rules::put(&common::store(d.dir.path()), &direct).unwrap();
+    let (bus, (batches_tx, mut batches)) = (Bus::default(), mpsc::unbounded_channel());
+    let (counters, activity) = (sweep.counters.clone(), Arc::clone(&sweep.activity));
+    let _engine = engine::spawn(&bus, Arc::clone(&d.accounts), Arc::new(Batches(batches_tx)), counters.clone(), Arc::clone(&activity), || {
+        chrono::Local::now().time()
+    });
+    finished(&sweep, now_ms());
+    let _sweeping = recordings::spawn(sweep);
+    // The sweep's delivery is under way, and counted; an update's phase A waits for its guard.
+    wait_for("the sweep's delivery", || activity.delivering.load(Ordering::SeqCst) == 1).await;
+    assert!(tokio::time::timeout(Duration::from_millis(100), d.accounts.module_writes().finished()).await.is_err());
+    bus.publish(Event::Message {
+        account: "test-echo:a".into(),
+        conversation: "c1".into(),
+        message: "m1".into(),
+        sender: "p1".into(),
+        own: false,
+        mentions_me: false,
+        direct: true,
+    });
+    // The batch goes out after its quiet period, while the sweep still waits for the sessions.
+    let batch = tokio::time::timeout(Duration::from_secs(30), batches.recv()).await.unwrap().unwrap();
+    assert_eq!(batch.conversation, "c1");
+    assert_eq!(counters.rule("r").dropped_no_session, 0, "the sweep's pass ended before the batch went out");
+    wait_for("the sweep's pass to end", || counters.rule("r").dropped_no_session == 1).await;
+    tokio::time::timeout(Duration::from_secs(10), d.accounts.module_writes().finished()).await.unwrap();
+    drop(sessions);
 }
 
 #[tokio::test]
