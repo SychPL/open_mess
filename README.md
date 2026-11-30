@@ -71,7 +71,9 @@ one syntax and real sign-in.
 - **Modules**: each platform is a WebAssembly component loaded at run time, so adding a messenger
   doesn't need a rebuild. The core does all networking, storage and secret handling for them.
 - **Triggers**: wake an agent when someone writes to you (into an open Claude Code session, or as
-  a new agent run), with batching, quiet hours and approval before sending.
+  a new agent run), with batching, quiet hours and approval before sending. On Windows a rule can
+  also wake one when a call's recording is ready, for meeting notes: see
+  [`docs/recipes/meeting-notes.md`](docs/recipes/meeting-notes.md).
 - **Coexistence**: open_mess acts like a separate device. Your official Teams keeps working as
   before, and reading through open_mess never marks anything as read.
 
