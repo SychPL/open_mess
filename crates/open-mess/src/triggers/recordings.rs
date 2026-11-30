@@ -150,9 +150,12 @@ pub struct Sweep {
 /// How one delivery ended.
 enum Outcome {
     Delivered,
-    /// The rule, the recording or the read permission changed since the pass chose it: nothing
-    /// went out, nothing is marked.
+    /// The recording or the read permission changed since the pass chose it: nothing went out,
+    /// nothing is marked.
     Gone,
+    /// The rule changed since the pass listed it: nothing went out, nothing is marked, and the
+    /// next pass takes the rule as it is now.
+    RuleChanged,
     NoSession,
     /// The rule's program runs, or as many programs as may.
     Busy,
@@ -246,7 +249,7 @@ impl Sweep {
                     false
                 }
                 Outcome::Gone => false,
-                Outcome::Busy => true,
+                Outcome::RuleChanged | Outcome::Busy => true,
                 Outcome::Failed => {
                     tracing::warn!(target: "open_mess::triggers", "a recording rule's program could not be started");
                     self.counters.count(&rule.id, |counters| &mut counters.failed_to_start);
@@ -278,14 +281,14 @@ impl Sweep {
                 match self.sessions.notify_with(params).await {
                     Some(true) => return Outcome::Delivered,
                     Some(false) => {}
-                    None => return Outcome::Gone,
+                    None => return self.refused(rule),
                 }
                 // No session took it: the rule's program instead, if it has one (spec 8.7).
                 let Some(program) = fallback_spawn else { return Outcome::NoSession };
                 program
             }
         };
-        let Some(payload) = self.fresh(rule, entry, now_ms).await else { return Outcome::Gone };
+        let Some(payload) = self.fresh(rule, entry, now_ms).await else { return self.refused(rule) };
         match spawn::start_now(&self.runs, &rule.id, program, serde_json::to_vec(&payload).unwrap_or_default()).await {
             Start::Started => Outcome::Delivered,
             Start::Busy => Outcome::Busy,
@@ -293,17 +296,27 @@ impl Sweep {
         }
     }
 
-    /// The payload of `entry`, if it may still go out right now (5.3): the rule, read again, is
-    /// enabled and still wants it, and the recording's `meta.json`, read again, is still there, in
-    /// the state the pass chose, and readable. Built from a fresh list, so `overlapping` names
+    /// Why [`Sweep::fresh`] refused: a changed rule ends the rule's pass, anything else only this
+    /// recording.
+    fn refused(&self, rule: &Rule) -> Outcome {
+        if self.unchanged(rule) { Outcome::Gone } else { Outcome::RuleChanged }
+    }
+
+    /// Whether `rule` is still the rule as stored: its condition, action, limits and state.
+    fn unchanged(&self, rule: &Rule) -> bool {
+        matches!(rules::get(&self.accounts.store(), &rule.id), Ok(Some(current)) if current == *rule)
+    }
+
+    /// The payload of `entry`, if it may still go out right now (5.3): `rule`, as the pass listed
+    /// it, is unchanged and wants it, and the recording's `meta.json`, read again, is still there,
+    /// in the state the pass chose, and readable. Built from a fresh list, so `overlapping` names
     /// only what is ready and readable now.
     async fn fresh(&self, rule: &Rule, entry: &Entry, now_ms: u64) -> Option<Value> {
-        let current = rules::get(&self.accounts.store(), &rule.id).ok()??;
         let (recordings, id) = (self.recordings.clone(), entry.id.clone());
         let (meta, all) = tokio::task::spawn_blocking(move || (recordings.meta(&id), recordings.list())).await.ok()?;
         let entry = Entry { id: entry.id.clone(), meta: meta.ok().filter(|meta| meta.state == entry.meta.state)? };
-        let wanted = current.enabled && ready(&current, &entry, now_ms) == Ready::Yes && self.readable(&entry.meta);
-        wanted.then(|| payload(&current.id, &entry, &all, &|meta| self.readable(meta)))
+        let wanted = self.unchanged(rule) && ready(rule, &entry, now_ms) == Ready::Yes && self.readable(&entry.meta);
+        wanted.then(|| payload(&rule.id, &entry, &all, &|meta| self.readable(meta)))
     }
 
     fn readable(&self, meta: &Meta) -> bool {
@@ -345,7 +358,7 @@ mod tests {
     use super::*;
     use crate::recording::{Meta, Reason, Source, State};
     use crate::store::Store;
-    use crate::triggers::rules::{Action, Condition, Rule};
+    use crate::triggers::rules::{Action, Condition, Rule, Spawn};
     use crate::triggers::spawn;
 
     const NOW: u64 = 10_000_000_000;
@@ -524,9 +537,10 @@ mod tests {
     async fn a_recording_deleted_or_changed_before_delivery_is_not_sent() {
         let dir = tempfile::tempdir().unwrap();
         let sweep = sweep(dir.path()).await;
-        let mut rule = rule(LOCAL, 1, false, 0);
         let save = |rule: &Rule| crate::triggers::rules::put_with(&sweep.accounts.store(), rule, true).unwrap();
-        save(&rule);
+        save(&rule(LOCAL, 1, false, 0));
+        // As the pass listed it, with the `since_ms` the core set.
+        let rule = crate::triggers::rules::get(&sweep.accounts.store(), "r").unwrap().unwrap();
         let now = crate::triggers::engine::now_ms();
         let meta = Meta { state: State::Done, start_ms: now - 10 * MIN, end_ms: Some(now), ..Meta::default() };
         // As the pass listed them.
@@ -552,11 +566,22 @@ mod tests {
         sweep.recordings.delete(&one.id).unwrap();
         assert_eq!(recording(&one).await, None);
 
-        // The rule turned off (turned on again, it waits only for recordings that end from then on).
+        // The rule changed since the pass listed it: another program, another hourly number, or
+        // turned off (turned on again, it waits only for recordings that end from then on).
         assert!(recording(&other).await.is_some());
-        rule.enabled = false;
+        let changed = |change: fn(&mut Rule)| {
+            let mut changed = rule.clone();
+            change(&mut changed);
+            changed
+        };
+        save(&changed(|rule| rule.action = Action::Spawn(Spawn { program: std::env::current_exe().unwrap(), args: Vec::new(), working_dir: None })));
+        assert_eq!(recording(&other).await, None);
+        save(&changed(|rule| rule.max_per_hour = 2));
+        assert_eq!(recording(&other).await, None);
         save(&rule);
-        assert!(sweep.fresh(&rule, &other, now).await.is_none());
+        assert!(recording(&other).await.is_some());
+        save(&changed(|rule| rule.enabled = false));
+        assert_eq!(recording(&other).await, None);
     }
 
     #[test]
