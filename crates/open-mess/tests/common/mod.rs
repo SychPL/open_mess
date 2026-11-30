@@ -13,7 +13,7 @@ use keyring_core::api::CredentialStore;
 use open_mess::accounts::Accounts;
 use open_mess::i18n;
 use open_mess::modules::{self, Modules};
-use open_mess::recording::{Meta, Recordings, State};
+use open_mess::recording::{Meta, Recordings, Source, State};
 use open_mess::store::Store;
 use open_mess::tools::Registry;
 use open_mess::triggers::Counters;
@@ -210,6 +210,23 @@ pub fn sweep(d: &Daemon, sessions: Sessions) -> Sweep {
 /// An audio recording, done, five minutes long, that ended at `end_ms`; returns its id.
 pub fn finished(sweep: &Sweep, end_ms: u64) -> String {
     sweep.recordings.create_with(&Meta { state: State::Done, start_ms: end_ms - 300_000, end_ms: Some(end_ms), ..Meta::default() }).unwrap()
+}
+
+/// A captions recording of `account`, done, five minutes long, that ended at `end_ms`, of a call
+/// with the chats `threads` (the first is its conversation); returns its id.
+pub fn captions(sweep: &Sweep, account: &str, threads: &[&str], end_ms: u64) -> String {
+    let threads: Vec<String> = threads.iter().map(|thread| (*thread).to_owned()).collect();
+    let meta = Meta {
+        state: State::Done,
+        start_ms: end_ms - 300_000,
+        end_ms: Some(end_ms),
+        source: Source::Captions,
+        account: Some(account.into()),
+        conversation: threads.first().cloned(),
+        threads,
+        ..Meta::default()
+    };
+    sweep.recordings.create_with(&meta).unwrap()
 }
 
 /// The recordings `rule` has handled, by id.

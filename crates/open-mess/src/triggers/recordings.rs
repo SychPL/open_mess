@@ -121,6 +121,9 @@ pub(crate) fn mark(store: &Store, rule: &str, recording: &str, state: State, now
 }
 
 /// Forgets the handled recordings older than [`KEEP_MARKS_MS`].
+// ponytail: marks age by the wall clock, so a clock set more than 8 days ahead and then corrected
+// forgets every mark and delivers the last week again; age them by the recording's `end_ms` if a
+// clock like that is ever seen.
 pub(crate) fn forget_old(store: &Store, now_ms: u64) -> Result<(), rusqlite::Error> {
     let cutoff = i64::try_from(now_ms.saturating_sub(KEEP_MARKS_MS)).unwrap_or(i64::MAX);
     store.conn().execute("DELETE FROM trigger_recordings WHERE at_ms < ?1", [cutoff])?;
@@ -205,7 +208,10 @@ impl Sweep {
             return;
         }
         let recordings = self.recordings.clone();
-        let Ok(mut all) = tokio::task::spawn_blocking(move || recordings.list()).await else { return };
+        let Ok(mut all) = tokio::task::spawn_blocking(move || recordings.list()).await else {
+            tracing::warn!(target: "open_mess::triggers", "the recordings could not be listed for the recording rules");
+            return;
+        };
         all.sort_by(|a, b| a.meta.end_ms.cmp(&b.meta.end_ms).then_with(|| a.id.cmp(&b.id)));
         let rules = {
             let store = self.accounts.store();
@@ -213,7 +219,10 @@ impl Sweep {
             let _ = forget_old(&store, now_ms);
             rules::list(&store)
         };
-        let Ok(rules) = rules else { return };
+        let Ok(rules) = rules else {
+            tracing::warn!(target: "open_mess::triggers", "the trigger rules could not be read for the recording rules");
+            return;
+        };
         let mut delivered = 0u64;
         for rule in rules.iter().filter(|rule| rule.enabled && matches!(rule.condition, Condition::Recording { .. })) {
             if !self.sweep_rule(rule, &all, now_ms, &mut delivered).await {
@@ -229,7 +238,10 @@ impl Sweep {
     /// counts what is left. False when nothing may go out now at all: an update or a scan of the
     /// modules holds the module writes.
     async fn sweep_rule(&self, rule: &Rule, all: &[Entry], now_ms: u64, delivered: &mut u64) -> bool {
-        let Ok(handled) = handled(&self.accounts.store(), &rule.id) else { return true };
+        let Ok(handled) = handled(&self.accounts.store(), &rule.id) else {
+            tracing::warn!(target: "open_mess::triggers", "a recording rule's handled recordings could not be read");
+            return true;
+        };
         let (mut waiting, mut stopped, mut go_on) = (0u64, false, true);
         for entry in all {
             let ready = ready(rule, entry, now_ms);
@@ -415,6 +427,7 @@ mod tests {
         let platform_failed = rule("teams:a", 1, true, 0);
         let local = rule(crate::permissions::LOCAL, 1, true, 0);
         let since = rule("teams:a", 1, false, NOW - 4 * MIN);
+        let at_since = rule("teams:a", 1, false, NOW - 5 * MIN);
         let not_recording = Rule::new("r", "teams:a", Condition::Direct, Action::Channel { fallback_spawn: None });
         let mut other_account = done(Source::Captions);
         other_account.meta.account = Some("teams:b".into());
@@ -439,6 +452,7 @@ mod tests {
             ("failed audio, local", &local, failed(Source::Audio, Some(Reason::Failed)), Ready::No),
             ("older than the try window", &platform, old, Ready::No),
             ("ended before the rule", &since, done(Source::Captions), Ready::No),
+            ("ended as the rule was saved", &at_since, done(Source::Captions), Ready::Yes),
             ("not a recording rule", &not_recording, done(Source::Captions), Ready::No),
         ];
         for (name, rule, entry, expected) in cases {
@@ -513,6 +527,8 @@ mod tests {
             audio("transcribing", State::Transcribing, 1_000, 2_000),
             audio("refused", State::Done, 1_000, 2_000),
             audio("before", State::Done, 0, 999),
+            // The newest start: listed first, were it listed.
+            audio("failed audio", State::Failed, 1_900, 2_000),
             entry("same-source", Source::Captions, State::Done, 1_000, Some(2_000)),
         ];
         for n in 0..6 {
@@ -521,6 +537,11 @@ mod tests {
         // The "refused" entry is the only audio one that starts at 1_000 and is done.
         let json = payload("r", &this, &all, &|meta| !(meta.source == Source::Audio && meta.start_ms == 1_000 && meta.state == State::Done));
         assert_eq!(json["overlapping"], serde_json::json!(["a5", "a4", "a3", "a2", "a1"]));
+        // A failed captions recording can still be read: an audio recording lists it.
+        let call = audio("call", State::Done, 1_000, 2_000);
+        let failed_captions = entry("failed captions", Source::Captions, State::Failed, 1_000, Some(2_000));
+        let json = payload("r", &call, &[call.clone(), failed_captions], &|_| true);
+        assert_eq!(json["overlapping"], serde_json::json!(["failed captions"]));
     }
 
     /// A sweep over `dir` with an empty accounts table and no modules.

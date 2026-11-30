@@ -7,6 +7,10 @@
 //!
 //! Limits (spec 15): one run per rule and [`MAX_RUNS`] in all; more batches wait, [`MAX_QUEUE`]
 //! per rule, the oldest dropped first; a run is stopped after the rule's run timeout.
+//!
+//! The sweep of finished call recordings starts its programs with [`start_now`] instead: now or
+//! not at all, never queued, so the recording waits on disk. The end of every run wakes the nudge
+//! given to [`Runs::on_finished`], and with it the sweep.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -38,7 +42,8 @@ pub type StillAllowed = Box<dyn Fn() -> bool + Send>;
 pub struct Runs {
     dir: PathBuf,
     timeout: Duration,
-    /// Where programs that could not start are counted.
+    /// Where the programs of [`deliver`] that could not start are counted; the caller of
+    /// [`start_now`] counts its own.
     counters: Counters,
     /// Woken whenever a run ends.
     nudge: OnceLock<Arc<Notify>>,
@@ -93,7 +98,8 @@ impl Runs {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Ends a run of `rule` and takes the oldest waiting batch that may run now, if any.
+    /// Ends a run of `rule`, of [`deliver`] or [`start_now`], wakes the nudge given to
+    /// [`Runs::on_finished`], and takes the oldest waiting batch that may run now, if any.
     fn finished(&self, rule: &str) -> Option<Queued> {
         let next = {
             let mut state = self.lock();

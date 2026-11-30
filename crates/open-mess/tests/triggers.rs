@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::NaiveTime;
-use common::{Daemon, finished, handled, info, now_ms};
+use common::{Daemon, captions, finished, handled, info, now_ms};
 use open_mess::events::{self, Bus, Event};
 use open_mess::permissions::{self, LOCAL, Write};
 use open_mess::triggers::channel::Sessions;
@@ -567,6 +567,11 @@ fn audio_rule(action: Action) -> Rule {
     Rule::new("r", LOCAL, Condition::Recording { min_minutes: 1, failed: false, since_ms: 0 }, action)
 }
 
+/// A rule of test-echo account "a", for the captions recordings of its calls.
+fn captions_rule(action: Action) -> Rule {
+    Rule::new("r", ACCOUNT, Condition::Recording { min_minutes: 1, failed: false, since_ms: 0 }, action)
+}
+
 /// A daemon with `rules` saved and a sweep over its recordings, without channel sessions.
 async fn sweeping(rules: &[Rule]) -> (Daemon, Sweep) {
     let d = common::daemon(&[]).await;
@@ -731,6 +736,72 @@ async fn an_unreadable_recording_waits_for_the_permission() {
 }
 
 #[tokio::test]
+async fn a_captions_recording_goes_to_the_rule_of_its_account_once() {
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("run.json");
+    let (d, sweep) = sweeping(&[captions_rule(Action::Spawn(program(&file, &[])))]).await;
+    for account in ["a", "b"] {
+        d.accounts.add("test-echo", info(account)).unwrap();
+    }
+    // Both older than the rule's own and readable: either one taken would go first, and the
+    // rule's own would wait for its program.
+    let end = now_ms();
+    captions(&sweep, "test-echo:b", &["t1"], end);
+    finished(&sweep, end + 1);
+    let id = captions(&sweep, ACCOUNT, &["t1", "t2"], end + 2);
+    sweep.pass(now_ms()).await;
+    assert_eq!(handled(d.dir.path(), "r"), [id.as_str()]);
+    assert_eq!((sweep.counters.rule("r").delivered, sweep.counters.rule("r").waiting), (1, 0));
+    wait_for("the run", || file.exists()).await;
+    let payload = got(&file);
+    assert_eq!(
+        (payload["recording"].as_str(), payload["source"].as_str(), payload["account"].as_str(), payload["conversation"].as_str()),
+        (Some(id.as_str()), Some("captions"), Some(ACCOUNT), Some("t1"))
+    );
+    assert_eq!(payload["threads"], serde_json::json!(["t1", "t2"]));
+    // Once the program is done, nothing more: neither this one again nor the other two.
+    wait_for("the run to end", || sweep.runs.running() == 0).await;
+    sweep.pass(now_ms()).await;
+    assert_eq!((sweep.counters.rule("r").delivered, sweep.runs.running()), (1, 0));
+    assert_eq!(handled(d.dir.path(), "r"), [id]);
+}
+
+#[tokio::test]
+async fn a_captions_recording_waits_for_the_read_permission_of_each_thread() {
+    let out = tempfile::tempdir().unwrap();
+    let (d, sweep) = sweeping(&[captions_rule(Action::Spawn(program(&out.path().join("run.json"), &[])))]).await;
+    d.accounts.add("test-echo", info("a")).unwrap();
+    let store = common::store(d.dir.path());
+    // The call's first chat may be read, its second may not.
+    permissions::set(&store, ACCOUNT, Some("t2"), false, Write::Confirm).unwrap();
+    let id = captions(&sweep, ACCOUNT, &["t1", "t2"], now_ms());
+    sweep.pass(now_ms()).await;
+    assert_eq!((sweep.counters.rule("r").delivered, sweep.counters.rule("r").waiting), (0, 0));
+    assert!(handled(d.dir.path(), "r").is_empty());
+    permissions::set(&store, ACCOUNT, Some("t2"), true, Write::Confirm).unwrap();
+    sweep.pass(now_ms()).await;
+    assert_eq!(handled(d.dir.path(), "r"), [id]);
+    assert_eq!(sweep.counters.rule("r").delivered, 1);
+}
+
+#[tokio::test]
+async fn a_recording_shorter_than_the_minimum_is_skipped_once() {
+    use open_mess::recording::{Meta, State};
+
+    let out = tempfile::tempdir().unwrap();
+    let (d, sweep) = sweeping(&[audio_rule(Action::Spawn(program(&out.path().join("run.json"), &[])))]).await;
+    // Half a minute, under the rule's one.
+    let end = now_ms();
+    let id = sweep.recordings.create_with(&Meta { state: State::Done, start_ms: end - 30_000, end_ms: Some(end), ..Meta::default() }).unwrap();
+    for _ in 0..2 {
+        sweep.pass(now_ms()).await;
+        let counters = sweep.counters.rule("r");
+        assert_eq!((counters.delivered, counters.skipped_short, counters.waiting), (0, 1, 0));
+    }
+    assert_eq!(handled(d.dir.path(), "r"), [id]);
+}
+
+#[tokio::test]
 async fn a_damaged_meta_stops_nothing() {
     let out = tempfile::tempdir().unwrap();
     let (d, sweep) = sweeping(&[audio_rule(Action::Spawn(program(&out.path().join("run.json"), &[])))]).await;
@@ -818,12 +889,31 @@ async fn the_bus_counters_stay_equal() {
     finished(&sweep, end);
     finished(&sweep, end + 1);
     let (counters, activity, nudge) = (sweep.counters.clone(), Arc::clone(&sweep.activity), Arc::clone(&sweep.nudge));
+    // The message engine beside it, on the same activity, fed as the daemon feeds it.
+    let bus = Bus::default();
+    let _engine = engine::spawn(&bus, Arc::clone(&d.accounts), Arc::new(Recorder::default()), Counters::default(), Arc::clone(&activity), local_time);
+    let (modules, queue) = mpsc::channel(8);
+    tokio::spawn(bus.clone().forward(queue, Arc::clone(&d.accounts), Arc::clone(&activity)));
     let _sweeping = recordings::spawn(sweep);
     nudge.notify_one();
+    let message = NewMessage {
+        module: "test-echo".into(),
+        account: "a".into(),
+        conversation: "c1".into(),
+        message: "m1".into(),
+        sender: "p1".into(),
+        own: false,
+        mentions_me: false,
+        direct: true,
+    };
+    modules.send(HostEvent::MessageArrived(message)).await.unwrap();
     // The second waits for the first program, whose end wakes the sweep long before its
     // five-minute scan.
     wait_for("both runs", || counters.rule("r").delivered == 2).await;
     assert_eq!(handled(d.dir.path(), "r").len(), 2);
-    // The sweep is no event of the bus: an update waiting for the bus to drain is not held up.
-    assert_eq!(activity.received.load(Ordering::SeqCst), activity.consumed.load(Ordering::SeqCst));
+    // The sweep is no event of the bus: the message is counted once each way, the passes not at
+    // all, so an update waiting for the bus to drain is not held up.
+    let (received, consumed) = (|| activity.received.load(Ordering::SeqCst), || activity.consumed.load(Ordering::SeqCst));
+    wait_for("the message to be consumed", || consumed() > 0).await;
+    assert_eq!((received(), consumed()), (1, 1));
 }

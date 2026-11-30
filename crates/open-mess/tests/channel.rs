@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{finished, handled, info, now_ms};
+use common::{captions, finished, handled, info, now_ms};
 use open_mess::bridge::{self, Locate, UNAVAILABLE};
 use open_mess::events::{Bus, Event};
 use open_mess::instance::InstanceLock;
@@ -424,6 +424,26 @@ async fn a_session_gets_the_recording_once() {
     sweep.pass(now_ms()).await;
     assert_eq!(sweep.counters.rule("r").delivered, 1);
     assert!(received(&mut got).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_session_gets_a_captions_recordings_account_and_conversation() {
+    let (port, registry, _stop) = daemon().await;
+    let d = common::daemon(&[]).await;
+    d.accounts.add("test-echo", info("a")).unwrap();
+    let rule =
+        Rule::new("r", "test-echo:a", Condition::Recording { min_minutes: 1, failed: false, since_ms: 0 }, Action::Channel { fallback_spawn: None });
+    rules::put_with(&common::store(d.dir.path()), &rule, true).unwrap();
+    let sweep = common::sweep(&d, registry.channel_sessions().clone());
+    let (_session, mut got) = connect(port, true).await;
+    wait_for("the channel session", || registry.channel_sessions().len() == 1).await;
+    let id = captions(&sweep, "test-echo:a", &["t1", "t2"], now_ms());
+    sweep.pass(now_ms()).await;
+    assert_eq!(handled(d.dir.path(), "r"), [id.as_str()]);
+    let notification = tokio::time::timeout(Duration::from_secs(10), got.recv()).await.unwrap().unwrap();
+    assert_eq!(notification["meta"], json!({"kind": "recording", "account": "test-echo:a", "conversation": "t1"}));
+    let content: Value = serde_json::from_str(notification["content"].as_str().unwrap()).unwrap();
+    assert_eq!((content["recording"].as_str(), &content["threads"]), (Some(id.as_str()), &json!(["t1", "t2"])));
 }
 
 /// A channel session that says when it is pinged, and answers once the test lets it.
