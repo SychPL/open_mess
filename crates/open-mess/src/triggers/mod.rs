@@ -9,6 +9,7 @@
 
 pub mod channel;
 pub mod engine;
+pub mod recordings;
 pub mod rules;
 pub mod spawn;
 
