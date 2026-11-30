@@ -17,7 +17,7 @@ use super::channel::Sessions;
 use super::engine::{self, Delivering, HOUR};
 use super::rules::{self, Action, Condition, Rule};
 use super::spawn::{self, Runs, Start};
-use super::{Activity, Counters};
+use super::{Actions, Activity, Counters};
 use crate::accounts::Accounts;
 use crate::pending;
 use crate::permissions::LOCAL;
@@ -160,6 +160,25 @@ enum Outcome {
     /// The rule's program runs, or as many programs as may.
     Busy,
     Failed,
+}
+
+/// The daemon's sweep of `recordings`, on the message engine's runs, sessions, `counters` and
+/// `activity`, so the two programs at once, the counters of `status` and an update's wait cover both;
+/// `nudge` wakes it, and so does the end of a rule's program (5.3).
+pub fn start(actions: &Actions, recordings: Recordings, counters: Counters, activity: Arc<Activity>, nudge: Arc<Notify>) -> JoinHandle<()> {
+    actions.runs.on_finished(Arc::clone(&nudge));
+    spawn(Sweep {
+        accounts: Arc::clone(&actions.accounts),
+        recordings,
+        sessions: actions.sessions.clone(),
+        runs: Arc::clone(&actions.runs),
+        counters,
+        activity,
+        nudge,
+        local_time: || chrono::Local::now().time(),
+        supported: crate::recording::SUPPORTED,
+        sent: Mutex::default(),
+    })
 }
 
 /// Sweeps at once, on every nudge and every [`SCAN_EVERY`], one pass at a time; a nudge during a

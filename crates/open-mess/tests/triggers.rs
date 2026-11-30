@@ -764,6 +764,50 @@ async fn an_existing_rule_is_ignored_where_recordings_are_not_supported() {
     assert!(handled(d.dir.path(), "r").is_empty());
 }
 
+/// As the daemon connects them (daemon.rs): the end of a transcription wakes the sweep, and so does
+/// the end of a rule's program, long before the five-minute scan. Only Windows keeps recordings.
+#[cfg(windows)]
+#[tokio::test]
+async fn the_daemons_wiring_wakes_the_sweep() {
+    use std::sync::atomic::AtomicU8;
+
+    use open_mess::recording::queue::Queue;
+    use open_mess::recording::{Meta, Recordings, State, Transcript};
+    use open_mess::triggers::Actions;
+    use open_mess::triggers::spawn::{RUN_TIMEOUT, Runs};
+
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("run.json");
+    let d = common::daemon(&[]).await;
+    rules::put(&common::store(d.dir.path()), &audio_rule(Action::Spawn(program(&file, &["--sleep", "2000"])))).unwrap();
+    let local = d.dir.path().join("local");
+    let kept = Recordings::new(&local);
+    // Two calls, whose transcriptions are held until the sweep's scan at its start is done.
+    let end = now_ms();
+    let call = |end: u64| kept.create_with(&Meta { state: State::Waiting, start_ms: end - 300_000, end_ms: Some(end), ..Meta::default() }).unwrap();
+    let (first, second) = (call(end), call(end + 1));
+    let held = Arc::new(AtomicBool::new(true));
+    let gate = Arc::clone(&held);
+    let ready = Arc::new(move || if gate.load(Ordering::SeqCst) { Err("held") } else { Ok(()) });
+    let engine = Arc::new(|_: &Path, _: Option<&str>, _: &AtomicBool, _: &AtomicU8| Ok(Transcript { language: None, cues: Vec::new() }));
+    let nudge = Arc::new(Notify::new());
+    let queue = Queue::start(&local, engine, ready, Arc::new(|| None), Arc::clone(&nudge)).unwrap();
+    let counters = Counters::default();
+    let runs = Runs::new(d.dir.path().join("runs"), RUN_TIMEOUT, counters.clone());
+    let actions = Actions { accounts: Arc::clone(&d.accounts), sessions: Sessions::default(), runs };
+    let _sweeping = recordings::start(&actions, kept.clone(), counters.clone(), Arc::default(), nudge);
+    wait_for("the scan at the start", || counters.to_json()["rules"].get("r").is_some()).await;
+    assert_eq!(counters.rule("r"), RuleCounters::default());
+    held.store(false, Ordering::SeqCst);
+    queue.wake();
+    // The second waits for the first program, whose end wakes the sweep again.
+    wait_for("both runs", || counters.rule("r").delivered == 2).await;
+    let mut both = vec![first, second.clone()];
+    both.sort();
+    assert_eq!(handled(d.dir.path(), "r"), both);
+    wait_for("the second run", || std::fs::read_to_string(&file).is_ok_and(|record| record.contains(&second))).await;
+}
+
 #[tokio::test]
 async fn the_bus_counters_stay_equal() {
     let out = tempfile::tempdir().unwrap();

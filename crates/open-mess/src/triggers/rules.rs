@@ -160,6 +160,12 @@ pub fn put_with(store: &Store, rule: &Rule, recordings_supported: bool) -> Resul
     Ok(autonomous.then_some(AUTONOMOUS_WARNING))
 }
 
+/// Whether `rule` can fire on this system: a recording rule cannot where no recordings are kept,
+/// which a data folder moved from Windows may hold (spec 2026-11-27-recording-trigger, 5.1).
+pub fn works_here(rule: &Rule) -> bool {
+    recording::SUPPORTED || !matches!(rule.condition, Condition::Recording { .. })
+}
+
 /// Deletes a rule; false when there was none.
 pub fn delete(store: &Store, id: &str) -> Result<bool, Error> {
     store.conn().execute("DELETE FROM trigger_seen WHERE rule = ?1", [id])?;

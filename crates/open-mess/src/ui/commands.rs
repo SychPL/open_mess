@@ -21,7 +21,7 @@ use crate::recording::captions::{self, Archiver};
 use crate::recording::recorder::{By, Recorder};
 use crate::recording::{Entry, Meta, Reason, Source, Speaker, State, valid_id};
 use crate::triggers::RuleCounters;
-use crate::triggers::rules::{self, Rule};
+use crate::triggers::rules::{self, Condition, Rule};
 use crate::update::release::Version;
 use crate::update::service::{UpdateService, UpdateView};
 use crate::{approval, cli, permissions};
@@ -750,6 +750,8 @@ pub struct RuleViewDto {
     #[serde(flatten)]
     pub rule: RuleDto,
     pub counters: RuleCounters,
+    /// False for a recording rule where no recordings are kept: it never fires here.
+    pub supported: bool,
 }
 
 /// What the window shows when a rule wakes agents that may write on their own (spec 8.7). It quotes
@@ -768,16 +770,20 @@ pub fn rules(state: &UiState) -> Result<Vec<RuleViewDto>, String> {
         .into_iter()
         .map(|rule| RuleViewDto {
             counters: state.counters.rule(&rule.id),
+            supported: rules::works_here(&rule),
             rule: RuleDto { id: rule.id.clone(), account: rule.account.clone(), enabled: rule.enabled, rule },
         })
         .collect())
 }
 
-/// Saves a rule, new or changed, for an account open_mess has. Returns the warning about agents
+/// Saves a rule, new or changed, for an account open_mess has, or one of finished recordings for
+/// the local recordings (spec 2026-11-27-recording-trigger, 5.1). Returns the warning about agents
 /// that may write on their own; the rule is saved anyway.
 pub fn put_rule(state: &UiState, dto: RuleDto) -> Result<Option<String>, String> {
     changes_allowed(state)?;
-    known_account(state, &dto.account)?;
+    if dto.account != permissions::LOCAL || !matches!(dto.rule.condition, Condition::Recording { .. }) {
+        known_account(state, &dto.account)?;
+    }
     let rule = Rule { id: dto.id, account: dto.account, enabled: dto.enabled, ..dto.rule };
     let warning = rules::put(&state.accounts.store(), &rule).map_err(text)?;
     Ok(warning.map(|_| autonomous_rule(i18n::current()).to_owned()))

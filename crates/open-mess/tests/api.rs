@@ -132,7 +132,7 @@ async fn status_over_api() {
     assert!(body["uptime_seconds"].is_u64());
     assert_eq!(body["modules"], json!([]));
     assert_eq!(body["accounts"], json!([]));
-    assert_eq!(body["triggers"], json!({"channel_sessions": 0, "counters": {"lagged": 0, "rules": {}}}));
+    assert_eq!(body["triggers"], json!({"channel_sessions": 0, "counters": {"lagged": 0, "rules": {}}, "unsupported_rules": []}));
 }
 
 #[tokio::test]
