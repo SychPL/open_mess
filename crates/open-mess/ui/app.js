@@ -1262,19 +1262,28 @@ let shownRecording = null;
 
 // Call recording (spec 2026-10-28-local-transcription, 4.6): the settings, the model and the
 // recordings. A transcript is other people's speech: it goes in through `el` only.
-async function renderRecording() {
+async function renderRecording(poll = false) {
   clearTimeout(recordingTimer);
   const [model, recording] = await Promise.all([call("model_status"), call("recordings")]);
   const page = content("recording");
+  // A progress refresh keeps the settings cards the user changed and has not saved yet; every
+  // other draw (opening the section, a save) builds them again from the daemon's state.
+  const kept = poll && recordingDirty ? recordingCards : null;
   page.replaceChildren();
-  recordingDirty = false;
   renderCaptionsKept(page, recording);
-  for (const settings of [renderRecordingSettings, renderCaptionsSettings]) {
-    const card = el("div", null, "card");
-    settings(card, recording);
-    if (!card.hasChildNodes()) continue;
-    for (const type of ["input", "change"]) card.addEventListener(type, () => (recordingDirty = true));
-    page.append(card);
+  if (kept) {
+    page.append(...kept);
+  } else {
+    recordingDirty = false;
+    recordingCards = [];
+    for (const settings of [renderRecordingSettings, renderCaptionsSettings]) {
+      const card = el("div", null, "card");
+      settings(card, recording);
+      if (!card.hasChildNodes()) continue;
+      for (const type of ["input", "change"]) card.addEventListener(type, () => (recordingDirty = true));
+      recordingCards.push(card);
+      page.append(card);
+    }
   }
   const root = el("div", null, "card");
   page.append(root);
@@ -1321,11 +1330,11 @@ async function renderRecording() {
 let recordingTimer = null;
 /** Whether a setting of the section was changed and not saved: drawing it again would undo the change. */
 let recordingDirty = false;
+/** The settings cards on the page, which a progress refresh keeps while `recordingDirty`. */
+let recordingCards = [];
 
 function pollRecording() {
-  if (current !== "recording") return;
-  if (recordingDirty) recordingTimer = setTimeout(pollRecording, 2000);
-  else renderRecording().catch(showError);
+  if (current === "recording") renderRecording(true).catch(showError);
 }
 
 function renderRecordingSettings(root, recording) {

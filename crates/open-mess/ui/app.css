@@ -203,6 +203,11 @@ code { font-family: Consolas, "Cascadia Mono", monospace; font-size: 13px; overf
 .form label.row > :last-child { justify-self: start; }
 .form label.row > textarea { justify-self: stretch; }
 
+/* Too narrow for both columns (menu, padding, a 300 px label and a 280 px field): field under label. */
+@media (max-width: 920px) {
+  .form label.row { grid-template-columns: minmax(0, 1fr); }
+}
+
 textarea { width: 100%; font: 13px/1.45 Consolas, "Cascadia Mono", monospace; }
 
 #sign-in {
