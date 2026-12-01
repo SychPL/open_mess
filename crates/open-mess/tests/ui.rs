@@ -270,6 +270,31 @@ async fn set_and_clear_override() {
 }
 
 #[tokio::test]
+async fn writing_set_to_never_in_the_window_stops_keep_active_also_past_its_until() {
+    let d = daemon(&[ECHO]).await;
+    d.accounts.add("test-echo", info("a")).unwrap();
+    let state = state(&d);
+    commands::set_permissions(&state, "test-echo:a", None, true, "autonomous").unwrap();
+    let set = d.registry.call("set_status", json!({"account": "test-echo:a", "keep_active": true})).await.unwrap();
+    assert_eq!(set["state"], "done");
+    // The row's until has passed, but the clock has not deleted it yet.
+    store(d.dir.path()).conn().execute("UPDATE keep_active SET until_ms = 1", []).unwrap();
+    commands::set_permissions(&state, "test-echo:a", None, true, "never").unwrap();
+    let handle = d.accounts.modules().handle("test-echo").unwrap();
+    let mut last = Value::Null;
+    for _ in 0..50 {
+        let writes: Value = serde_json::from_str(&handle.call("a", "writes", "{}").await.unwrap()).unwrap();
+        let calls: Vec<Value> = writes["items"].as_array().unwrap().iter().filter(|w| w["tool"] == "set_status").map(|w| w["args"].clone()).collect();
+        if calls.len() == 2 {
+            last = calls[1].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(last, json!({"keep_active": false}));
+}
+
+#[tokio::test]
 async fn the_local_recordings_have_one_read_permission() {
     let d = daemon(&[]).await;
     let state = state(&d);
