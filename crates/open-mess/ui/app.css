@@ -2,27 +2,33 @@
   color-scheme: light dark;
   --bg: #ffffff;
   --panel: #f3f4f6;
+  --hover: #e5e7eb;
   --text: #111827;
-  --muted: #6b7280;
+  --muted: #5b6472;
   --border: #d1d5db;
   --accent: #2563eb;
   --accent-text: #ffffff;
   --danger: #b91c1c;
+  --danger-bg: #fef2f2;
   --ok: #15803d;
-  --warn: #b45309;
+  --warn: #92400e;
+  --warn-bg: #fffbeb;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #111827;
     --panel: #1f2937;
+    --hover: #374151;
     --text: #f3f4f6;
-    --muted: #9ca3af;
-    --border: #374151;
+    --muted: #a3acb9;
+    --border: #3b4656;
     --accent: #3b82f6;
     --danger: #f87171;
+    --danger-bg: #3a1d22;
     --ok: #4ade80;
     --warn: #fbbf24;
+    --warn-bg: #3a2f14;
   }
 }
 
@@ -36,8 +42,11 @@ body {
   display: flex;
   background: var(--bg);
   color: var(--text);
-  font: 14px/1.45 "Segoe UI", system-ui, sans-serif;
+  font: 14px/1.5 "Segoe UI", system-ui, sans-serif;
+  accent-color: var(--accent);
 }
+
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 #menu {
   display: flex;
@@ -48,11 +57,16 @@ body {
   padding: 16px 8px;
   background: var(--panel);
   border-right: 1px solid var(--border);
+  overflow-y: auto;
 }
 
 .brand { font-weight: 600; font-size: 16px; padding: 0 12px 12px; }
 
 #menu button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   text-align: left;
   padding: 8px 12px;
   border: 0;
@@ -63,53 +77,80 @@ body {
   cursor: pointer;
 }
 
-#menu button:hover { background: var(--border); }
-#menu button.active { background: var(--accent); color: var(--accent-text); }
+#menu button:hover { background: var(--hover); }
+#menu button.active { background: var(--accent); color: var(--accent-text); font-weight: 600; }
 
 #menu footer { margin-top: auto; padding: 12px; font-size: 12px; white-space: pre-line; }
 
-ul { margin: 0; padding-left: 18px; }
+main { flex: 1; min-width: 0; overflow-y: auto; padding: 24px 32px 48px; }
 
-main { flex: 1; overflow-y: auto; padding: 24px 32px; }
+/* Lines of text stay readable on a wide window. */
+main > * { max-width: 880px; }
 
 h1 { font-size: 20px; margin: 0 0 16px; }
-h2 { font-size: 15px; margin: 24px 0 8px; }
+h2 { font-size: 15px; margin: 0; }
+p, ul, dl { margin: 0; }
+ul { padding-left: 18px; }
+
+/* One rhythm for everything a section, a card or the dialog stacks. */
+.content > * + *, .card > * + *, .dialog > * + *, .group > * + * { margin-top: 12px; }
+.content > h2 { margin-top: 28px; }
+.content > h2:first-child { margin-top: 0; }
+.card > h2:not(:first-child) { margin-top: 20px; }
+/* A name and the line under it belong together. */
+.card > strong + .muted { margin-top: 0; }
 
 .muted { color: var(--muted); }
-.error { color: var(--danger); }
-.notice { color: var(--warn); }
+
+.error, .notice {
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid currentColor;
+}
+
+.error { color: var(--danger); background: var(--danger-bg); }
+.notice { color: var(--warn); background: var(--warn-bg); }
+main > .error, main > .notice { margin: 0 0 16px; }
 
 /* An update's new version is being checked: nothing in these sections saves. */
 .content[inert] :is(button, input, select, textarea) { opacity: 0.5; }
 
 .badge {
   display: inline-block;
-  min-width: 18px;
+  min-width: 20px;
   padding: 0 6px;
-  border-radius: 9px;
+  border-radius: 10px;
   background: var(--danger);
   color: #ffffff;
   font-size: 12px;
+  font-weight: 600;
+  line-height: 20px;
   text-align: center;
+}
+
+@media (prefers-color-scheme: dark) {
+  .badge { color: #111827; }
 }
 
 .card {
   border: 1px solid var(--border);
   border-radius: 8px;
-  padding: 12px 16px;
-  margin-bottom: 12px;
+  padding: 16px;
 }
 
-.row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-.grow { flex: 1; min-width: 0; }
+.row { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; }
+.row > * + * { margin-top: 0; }
+.grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
 .dot.ok { background: var(--ok); }
-.dot.warn { background: var(--warn); }
+/* Amber in both themes: the text colour of a warning is too dark to tell from the red dot. */
+.dot.warn { background: #d97706; }
 .dot.bad { background: var(--danger); }
 
-button.action, select, textarea, input[type="text"], input[type="number"], input[type="time"] {
-  padding: 6px 12px;
+button.action, select, textarea, input:not([type="checkbox"]) {
+  min-height: 32px;
+  padding: 5px 12px;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg);
@@ -117,31 +158,52 @@ button.action, select, textarea, input[type="text"], input[type="number"], input
   font: inherit;
 }
 
-button.action { cursor: pointer; }
-button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+input[type="checkbox"] { width: 16px; height: 16px; margin: 0; flex-shrink: 0; }
+input[type="number"] { width: 110px; }
+input[type="text"] { min-width: 280px; }
+input[type="text"]:read-only { background: var(--panel); }
+
+button.action { cursor: pointer; white-space: nowrap; }
+button.action:hover:not(:disabled) { background: var(--hover); }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
+button.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.1); }
 button.danger { color: var(--danger); }
+button.danger:hover:not(:disabled) { background: var(--danger-bg); border-color: var(--danger); }
 button.action:disabled { opacity: 0.5; cursor: default; }
 
-dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 8px 0; }
+/* A long label wraps instead of pushing the values away. */
+dl { display: grid; grid-template-columns: fit-content(240px) 1fr; gap: 4px 16px; }
 dt { color: var(--muted); }
 dd { margin: 0; overflow-wrap: anywhere; }
 
-pre, .content-text {
+pre, .content-text, .transcript {
+  margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font: 13px/1.45 Consolas, "Cascadia Mono", monospace;
 }
 
-.content-text {
-  max-height: 320px;
-  overflow-y: auto;
+.content-text, .transcript {
   padding: 8px 12px;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--panel);
 }
 
-code { font-family: Consolas, "Cascadia Mono", monospace; overflow-wrap: anywhere; }
+.content-text { max-height: 320px; overflow-y: auto; }
+.card > h2 + .content-text { margin-top: 4px; }
+
+.transcript { font-family: inherit; font-size: inherit; }
+.transcript > p + p { margin-top: 4px; }
+
+code { font-family: Consolas, "Cascadia Mono", monospace; font-size: 13px; overflow-wrap: anywhere; }
+
+/* A form's labels in one column, its fields in the next. */
+.form label.row { display: grid; grid-template-columns: minmax(0, 300px) minmax(0, 1fr); }
+.form label.row > :last-child { justify-self: start; }
+.form label.row > textarea { justify-self: stretch; }
+
+textarea { width: 100%; font: 13px/1.45 Consolas, "Cascadia Mono", monospace; }
 
 #sign-in {
   position: fixed;
@@ -160,14 +222,22 @@ code { font-family: Consolas, "Cascadia Mono", monospace; overflow-wrap: anywher
   border-radius: 10px;
   background: var(--bg);
   border: 1px solid var(--border);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
 }
+
+#sign-in h1 { margin: 0; }
+#sign-in img { display: block; max-width: 100%; background: #ffffff; }
 
 .code { font: 600 28px/1.2 Consolas, "Cascadia Mono", monospace; letter-spacing: 2px; user-select: all; }
 
-.choice { width: 100%; text-align: left; margin-bottom: 6px; }
-
-textarea { width: 100%; font: 13px/1.45 Consolas, "Cascadia Mono", monospace; }
-input[type="text"] { min-width: 280px; }
+.choice { display: block; width: 100%; text-align: left; white-space: normal; }
+.dialog > .choice + .choice { margin-top: 6px; }
 
 table { border-collapse: collapse; width: 100%; }
-th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+th { color: var(--muted); font-weight: 600; font-size: 13px; }
+tr:last-child > td { border-bottom: 0; }
+
+/* A cell of controls stays a cell (its border lines up with the row's); the controls sit in a line. */
+td.row { display: table-cell; }
+td.row > * { display: inline-flex; vertical-align: middle; margin: 2px 8px 2px 0; }
