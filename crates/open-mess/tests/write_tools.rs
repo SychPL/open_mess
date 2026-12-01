@@ -258,7 +258,11 @@ async fn an_approval_runs_only_the_tool_it_showed() {
     assert!(writes(&d).await.is_empty());
 }
 
-#[tokio::test]
+// On more than one thread, as the daemon runs: while the old version is busy in `end-sessions` it
+// is always ready to run, and a runtime with one thread then looks at its timers only every 61
+// polls, each an epoch tick long. The sleeps below took most of a second each so, and on Windows
+// the two of them outlasted the 2 s of the block.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_scan_blocks_module_writes_until_the_old_version_left() {
     let d = daemon(&[ECHO]).await;
     d.accounts.add("test-echo", info("a")).unwrap();
