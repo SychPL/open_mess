@@ -636,7 +636,7 @@ async function renderPermissions() {
 }
 
 function kinds() {
-  return { send: tr("Wysłanie", "Send"), edit: tr("Edycja", "Edit"), react: tr("Reakcja", "Reaction") };
+  return { send: tr("Wysłanie", "Send"), edit: tr("Edycja", "Edit"), react: tr("Reakcja", "Reaction"), set_status: tr("Zmiana statusu", "Status change") };
 }
 
 function outcomes() {
@@ -660,15 +660,26 @@ function waitingCard(preview) {
   const participants = preview.participants.length > 0 ? preview.participants.join(", ") : tr("brak (kanał)", "none (channel)");
   // A module tool's approval is for the conversation: who is in it now is shown, not approved.
   const tool = preview.description !== null;
+  // A status is the account's own: no conversation.
+  const status = preview.kind === "set_status";
   card.append(
-    details([
-      [tr("Konto", "Account"), preview.account],
-      [tr("Rozmowa", "Conversation"), preview.conversation],
-      [tool ? tr("Teraz w rozmowie", "In it now") : tr("Uczestnicy", "Participants"), participants],
-    ]),
+    details(
+      status
+        ? [[tr("Konto", "Account"), preview.account]]
+        : [
+            [tr("Konto", "Account"), preview.account],
+            [tr("Rozmowa", "Conversation"), preview.conversation],
+            [tool ? tr("Teraz w rozmowie", "In it now") : tr("Uczestnicy", "Participants"), participants],
+          ],
+    ),
   );
   const block = (label, text) => card.append(el("h2", label), el("div", text, "content-text"));
-  if (tool) {
+  if (status) {
+    block(tr("Nowy status", "New status"), preview.text);
+    if (preview.text.includes("keep_active: on")) {
+      card.append(el("p", tr("Inni będą widzieć konto jako dostępne, także gdy nie ma Cię przy komputerze.", "Others will see the account as available, also while you are away from the computer."), "muted"));
+    }
+  } else if (tool) {
     block(tr("Co zrobi narzędzie modułu", "What the module's tool does"), preview.description);
     if (preview.arguments.length > 0) block(tr("Argumenty", "Arguments"), preview.arguments.join("\n"));
     card.append(el("p", tr("Zgoda dotyczy rozmowy, nie tylko osób, które są w niej teraz.", "The approval is for the conversation, not only for the people in it now."), "muted"));

@@ -1,6 +1,6 @@
 //! The module manifest: name, network hosts and sign-in identity (spec 8.3, 9.1).
 
-use crate::session::{AUTHSVC_SCOPE, CHAT_SCOPE, MCPS_SCOPE, RECORDING_SCOPE, SEARCH_SCOPE};
+use crate::session::{AUTHSVC_SCOPE, CHAT_SCOPE, MCPS_SCOPE, PRESENCE_SCOPE, RECORDING_SCOPE, SEARCH_SCOPE};
 
 /// The Teams desktop client id; its redirect is `https://login.microsoftonline.com/common/oauth2/nativeclient`
 /// (docs/protocols/teams.md 1.1 and 1.3, spec 9.1).
@@ -56,6 +56,9 @@ const HOSTS: &[&str] = &[
     "*.sharepoint.com",
     // 10.7: the call store and the conversation service of live captions.
     "api.flightproxy.teams.microsoft.com",
+    // 12: the presence service, `unifiedPresence` (and its regional hosts).
+    "presence.teams.microsoft.com",
+    "*.presence.teams.microsoft.com",
 ];
 
 /// Teams media, ID 11 of Microsoft's published Microsoft 365 address list (docs 10.7): the only
@@ -63,10 +66,11 @@ const HOSTS: &[&str] = &[
 const MEDIA_PEERS: &[&str] = &["52.112.0.0/14", "52.122.0.0/15", "2603:1063::/38"];
 
 /// Token audiences the module asks WAM for (docs/protocols/teams.md 1.4): authsvc and middle
-/// tier, chat service, search, MCPS, the recording resource the captions bot takes (docs 10.8).
+/// tier, chat service, search, MCPS, the recording resource the captions bot takes (docs 10.8),
+/// the presence service (docs 12).
 /// SharePoint's audience is the organization's own origin, known only after sign-in, so it is a
 /// pattern of one label (spec 2026-10-28-meetings-transcripts, 5.2).
-const SCOPES: &[&str] = &[AUTHSVC_SCOPE, CHAT_SCOPE, SEARCH_SCOPE, MCPS_SCOPE, RECORDING_SCOPE, "https://*.sharepoint.com/.default"];
+const SCOPES: &[&str] = &[AUTHSVC_SCOPE, CHAT_SCOPE, SEARCH_SCOPE, MCPS_SCOPE, RECORDING_SCOPE, PRESENCE_SCOPE, "https://*.sharepoint.com/.default"];
 
 pub fn manifest() -> Manifest {
     let strings = |list: &[&str]| list.iter().map(|s| s.to_string()).collect();

@@ -159,6 +159,7 @@ pub fn authz() -> Value {
             "amsV2": "https://eu-prod.asyncgw.teams.microsoft.com",
             "search": "https://teams.microsoft.com/api/search/emea",
             "mcpService": "https://teams.microsoft.com/api/mcps/eu",
+            "unifiedPresence": "https://presence.teams.microsoft.com",
         },
         "tokens": {"skypeToken": "synthetic-skype-token", "expiresIn": 4500, "tokenType": "SkypeToken"},
     })

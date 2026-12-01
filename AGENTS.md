@@ -64,7 +64,11 @@ The daemon runs all day and holds the user's sessions; a crash drops every accou
   owner's decision of 2026-10-29 (`.specs/2026-10-29-live-captions.md`, O1): while a live-captions
   session the user approved, or a session of the captions archive the user turned on in the window
   (`.specs/2026-11-04-captions-archive.md`, 4.1), is in a call, the official client shows that the
-  user is in the call on another device. Nothing else of the official client changes.
+  user is in the call on another device. A second exception, the owner's decision of 2026-11-27
+  (`.specs/2026-11-27-set-status.md`, O4 and O5): a status set with `set_status` is the user's
+  status, which the official client and everyone else see, and while `keep_active` is on open_mess
+  publishes one presence endpoint of its own and reports it active. Apart from that it publishes no
+  presence and no activity. Nothing else of the official client changes.
 - **No token extraction.** Accounts sign in through the platform's own sign-in flow, inside
   open_mess. Never copy tokens, cookies or browser profiles from another app.
 - **Secrets never leave the user's machine; message contents go only to the platform itself and

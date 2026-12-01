@@ -111,9 +111,12 @@ async fn module_dto_lists_hosts_and_identity() {
     assert_eq!(teams.media, ["52.112.0.0/14", "52.122.0.0/15", "2603:1063::/38"]);
     let wam = teams.wam.as_ref().unwrap();
     assert_eq!(wam.client_id, "1fec8e78-bce4-4aaf-ab1b-5451cc387264");
-    // With the recording resource the captions bot takes (spec 2026-11-04-captions-archive, 4.3).
-    assert_eq!(wam.scopes.len(), 6);
+    // With the recording resource the captions bot takes (spec 2026-11-04-captions-archive, 4.3)
+    // and the presence service (spec 2026-11-27-set-status, 3.3).
+    assert_eq!(wam.scopes.len(), 7);
     assert!(wam.scopes.iter().any(|s| s == "4580fd1d-e5a3-4f56-9ad1-aab0e3bf8f76/.default"), "{:?}", wam.scopes);
+    assert!(wam.scopes.iter().any(|s| s == "https://presence.teams.microsoft.com/.default"), "{:?}", wam.scopes);
+    assert!(teams.hosts.contains(&"presence.teams.microsoft.com".to_string()), "{:?}", teams.hosts);
     // The SharePoint pattern is shown with the trust it hands over (spec 2026-10-28-meetings-transcripts, 5.2).
     assert!(
         wam.scopes.iter().any(|s| s.starts_with("https://*.sharepoint.com/.default - ") && s.contains("Sites.FullControl.All")),
@@ -264,6 +267,31 @@ async fn set_and_clear_override() {
     assert!(commands::set_permissions(&state, "test-echo:nobody", None, true, "never").is_err());
     assert!(commands::set_permissions(&state, "test-echo:a", Some(" ".into()), true, "never").is_err());
     assert!(commands::permissions(&state, "test-echo:nobody").is_err());
+}
+
+#[tokio::test]
+async fn writing_set_to_never_in_the_window_stops_keep_active_also_past_its_until() {
+    let d = daemon(&[ECHO]).await;
+    d.accounts.add("test-echo", info("a")).unwrap();
+    let state = state(&d);
+    commands::set_permissions(&state, "test-echo:a", None, true, "autonomous").unwrap();
+    let set = d.registry.call("set_status", json!({"account": "test-echo:a", "keep_active": true})).await.unwrap();
+    assert_eq!(set["state"], "done");
+    // The row's until has passed, but the clock has not deleted it yet.
+    store(d.dir.path()).conn().execute("UPDATE keep_active SET until_ms = 1", []).unwrap();
+    commands::set_permissions(&state, "test-echo:a", None, true, "never").unwrap();
+    let handle = d.accounts.modules().handle("test-echo").unwrap();
+    let mut last = Value::Null;
+    for _ in 0..50 {
+        let writes: Value = serde_json::from_str(&handle.call("a", "writes", "{}").await.unwrap()).unwrap();
+        let calls: Vec<Value> = writes["items"].as_array().unwrap().iter().filter(|w| w["tool"] == "set_status").map(|w| w["args"].clone()).collect();
+        if calls.len() == 2 {
+            last = calls[1].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(last, json!({"keep_active": false}));
 }
 
 #[tokio::test]

@@ -5,7 +5,8 @@ request was sent to a Microsoft service, and nothing from the official client's 
 (`%LOCALAPPDATA%\Packages\MSTeams_8wekyb3d8bbwe\`) or any browser profile was read. Facts later
 checked on the wire, with the user present, are in "Live results" at the end and override the
 static sections where they differ. Section 11 (2026-10-29) is about what Windows shows of the
-client's audio, checked live, not about the protocol.
+client's audio, checked live, not about the protocol. Section 12 (2026-11-27) is static analysis of
+presence and the user's status, from a newer package.
 
 Every fact carries one marker:
 
@@ -300,6 +301,9 @@ builder (`Xe`) is generic: the module must allow-list property names instead of 
   spec changes).
 - Presence publishes its own endpoint (`PresenceCreateEndpointHelper`, UPS) and heartbeats; open_mess
   must not publish presence or user activity, or it may change what colleagues see.
+  The status the user picks is a different thing, a forced availability of the user, not of an
+  endpoint (section 12). The one case where open_mess does publish an endpoint is the "keep active"
+  the user asks for (12.3; spec 2026-11-27-set-status, O5).
 
 ## 5. Trouter (live events)
 
@@ -1093,6 +1097,100 @@ builds of scratch benchmarks outside the repository; each line is one run.
   outside a call.
 - Switching the device in Teams during a call: how long the sessions are gone.
 
+## 12. Presence and status (2026-11-27)
+
+Static analysis only, of a newer package than sections 1-11: `MSTeams_26304.1207.5384.858_x64__8wekyb3d8bbwe`,
+chunks `presence-service-f58faf90b48d36a7.js` (sha256 `ad675002e11f76fe...`, 7.9 kB, read whole),
+`precompiled-shared-worker-cbc4d0c6d1cd6def.js` (presence manager and resolvers) and
+`config-prod-6f2674e1d627c38c.js`. Found with ripgrep over the decompressed copy, as in "Sources and
+method". No request was sent; everything open_mess will depend on is in "Needs live capture" 20-25.
+
+### 12.1 What a status is
+
+- **CONFIRMED** the status the user picks is a "forced availability", separate from the presence each
+  endpoint publishes (`PUT v1/me/endpoints/`, heartbeat `POST v1/me/reportmyactivity/`). It belongs to
+  the user, not to a device: every client shows it, and the service combines it with the endpoints'
+  presence. open_mess still publishes no endpoint and reports no activity (section 4).
+- **CONFIRMED** the values a client may force (`presence-service`, validator `Z` of `setMyStatus`):
+  `Available`, `Busy`, `DoNotDisturb`, `BeRightBack`, `Away` with no `activity`, and `Offline` only
+  with `activity: "OffWork"` ("Appear offline"). Anything else is rejected in the client with
+  `InvalidInput` before a request is made. No body at all is the reset to the automatic status.
+- **CONFIRMED** the values a status can have when read (GraphQL enum `Availability`, shared worker):
+  `PresenceUnknown`, `Available`, `AvailableIdle`, `Away`, `Busy`, `BusyIdle`, `DoNotDisturb`,
+  `BeRightBack`, `Offline`. `AvailableIdle` and `BusyIdle` come from the service, never from the user.
+  Activities an endpoint publishes with them (validator `Y` of `publishEndpointPresence`):
+  `Available`/`Available`, `Busy`/`InACall`, `Busy`/`InAConferenceCall`, `DoNotDisturb`/`Presenting`,
+  `Away`/`Away`. **UNCONFIRMED** the full list of activities the service returns (`InAMeeting`,
+  `OutOfOffice`, `Focusing` and others are set by the service from the calendar).
+
+### 12.2 Requests
+
+All **CONFIRMED** in `presence-service` (request builders `le`, `pe`, `ce`, header builder `u`):
+
+- Set the status: `PUT <base>/v1/me/forceavailability/`, body
+  `{"availability":"<value>"[,"activity":"OffWork"][,"desiredExpirationTime":"<ISO 8601>"]}`
+  (`mCt` in the shared worker). The expiry is left out for "never": the picker's choices are 30
+  minutes, 1, 2 and 4 hours, today, this week, a date, or never (`BSe`).
+- Reset the status: the same `PUT` with no body (`resetPresence` passes `undefined`).
+- Status message: `PUT <base>/v1/me/publishnote`, body `{"message":"<text>","expiry":"<ISO 8601>"}`;
+  clearing it is `{"message":""}` (`resetStatusNote`). The client refuses a message longer than its
+  `statusNoteLimit` (**UNCONFIRMED** value; 280 characters in the user interface). The message may
+  carry HTML and `<at>` mentions behind `enableHTMLInStatusNote` / `enableAtMentionInStatusNote`;
+  **UNCONFIRMED** the suffix `<pinnednote></pinnednote>` older clients used for "show when people
+  message me".
+- Read presence: `POST <base>/v1/presence/getpresence/`, body a JSON array of `{"mri":"8:orgid:<oid>"}`
+  (with `etag` and `source` for a pending one); the answer is an array of
+  `{mri, status, etag, source, presence: {availability, activity, note?, ...}}` where `status` is
+  `20000` OK, `20200` pending, `40300`, `40400`, `40401`, `40402`, `50000`... (`I`). **UNCONFIRMED** the
+  field that says a status is forced and until when.
+- Headers on each: `Content-Type: application/json`, `x-ms-client-user-agent: Teams-V2-Desktop` (or
+  `Teams-V2-Web`), `x-ms-correlation-id: <uuid>`, optional `x-ms-endpoint-id: <presence endpoint id>`
+  and `x-ms-client-caller: <caller name>`. The endpoint id is optional in the builder
+  (`...n?{"x-ms-endpoint-id":n}:{}`); open_mess has none to send.
+- Only HTTP 200 is a success (`allowedResponses: [OK]`); retries at 1 s x 1.5^n, 10 at most, on a
+  server timeout or a failed fetch.
+- **CONFIRMED** base URL: `regionGtms.unifiedPresence` (live in "Live results" 2:
+  `https://presence.teams.microsoft.com`), or `regionGtms.presenceUPS` when the AFD endpoint is on
+  (`enableAfdPresenceEndpoint: true` in `config-prod`) and the service was built with a token
+  resource. A redirect is followed up to 10 times with `BehaviorOverride: redirectAs404`.
+- **UNCONFIRMED** token: with `enableSendPresenceTokenToUPS: true` (`config-prod`) the request is
+  authorized for the presence resource (`https://presence.teams.microsoft.com/` is among
+  `criticalResources`), otherwise with the middle tier's token (`api.spaces.skype.com`). Which of the
+  two the service takes from open_mess needs the capture.
+- **CONFIRMED** the client holds back a set while an identical one is in flight and throttles
+  repeated sets (`enableSetPresenceConcurrencyControl`, `enableSetPresenceThrottleControl`), and does
+  not post at all in Skype for Business coexistence mode (`canPostToUPS`).
+
+### 12.3 Staying active: endpoint presence and activity
+
+What keeps a user "Available" instead of "Away" is not the forced availability but an endpoint that
+reports itself active. All **CONFIRMED** in the shared worker (`PresenceCreateEndpointJob`,
+`PresencePostHeartbeatJob`, `PresencePostHeartbeatHelper`) and `presence-service`:
+
+- Publish the endpoint: `PUT <base>/v1/me/endpoints/`, body
+  `{"id":"<endpoint id>","availability":"Available","activity":"Available","activityReporting":"Direct"|"Transport","deviceType":"Desktop"|"Web"}`;
+  HTTP 200 or 201. The pairs the client publishes are those of 12.1 (`Available`/`Available` for an
+  active machine, `Away`/`Away` for an idle one). `x-ms-endpoint-id` carries the same id.
+- `activityReporting` (`kNe`): `Transport` when `enableReportingUserActivityThroughTrouterByPresence`
+  is on (it is, in `config-prod`): the official client reports activity over Trouter (`userActivity`)
+  and posts the heartbeat only hourly (`presencePostHeartbeatTrouterIntervalInMs: 3600000`). `Direct`
+  is the other mode: the heartbeat alone carries the activity, every
+  `presencePostHeartbeatIntervalInMs: 120000`.
+- Heartbeat: `POST <base>/v1/me/reportmyactivity/`, body `{"endpointId":"<id>","isActive":true|false}`.
+  A 404 means the endpoint is gone and is published again.
+- Remove the endpoint: `DELETE <base>/v1/me/endpoints/<id>`.
+- **CONFIRMED** a presence read carries `forcedAvailability` (an object with `expiry`) when the status
+  is forced (`ww`: `isForcedAvailability: !!forcedAvailability`), `lastActiveTime`, `note`
+  (`message`, `publishTime`, `expiry`; shown only while `expiry` is in the future), `calendarData`
+  (`isOutOfOffice`) and `workLocation`. Activities the client knows: `Available`, `Away`,
+  `BeRightBack`, `Busy`, `DoNotDisturb`, `InACall`, `InAConferenceCall`, `InAMeeting`, `Inactive`,
+  `OffWork`, `Offline`, `OutOfOffice`, `PresenceUnknown`, `Presenting`, `UrgentInterruptionsOnly`.
+- **UNCONFIRMED** all of the effect: whether the service keeps the user `Available` on one `Direct`
+  endpoint that heartbeats `isActive: true` while the official client's endpoint is idle or away, how
+  long after the last heartbeat it lets go, and whether a forced `Available` alone would do.
+  Settled live ("Live results" 24): the endpoint holds, the service lets go about 6 minutes after the
+  last heartbeat, and a forced `Available` alone does not hold against `Away`.
+
 ## Proposed spec changes
 
 Section 9 of `.specs/2026-10-26-open-mess-design.md` should change as follows:
@@ -1188,6 +1286,20 @@ the user present (spec 9.5):
     join notice or sound, the "on another device" banner).
 19. Whether the organizer can turn captions alone off in the meeting options, and whether the
     service keeps anything of captions that run without transcription (section 10.4).
+20. [done ("Live results" 23): the presence token, on either base, without the endpoint id] Presence (section 12): which token `PUT v1/me/forceavailability/` takes from open_mess (the
+    presence resource or the middle tier's), on `unifiedPresence` or `presenceUPS`, and whether it is
+    accepted without `x-ms-endpoint-id`.
+21. [done for a set, an expiry and a reset ("Live results" 23); a value the client never sends was not tried] The answer to a set, a reset and an expiry (status code, body), and to a value the client
+    never sends.
+22. `PUT v1/me/publishnote`: the answer, the longest message, and what an expiry in the past does.
+23. [done ("Live results" 23): `forcedAvailability` and `note`] `POST v1/presence/getpresence/` for the user's own MRI: the keys that tell a forced status and
+    its expiry from the automatic one, and the note's keys.
+24. [done ("Live results" 24): the endpoint holds, a forced `Available` alone does not] Staying active (12.3): with the official client idle, does a forced `Available` alone hold, or
+    one `Direct` endpoint of open_mess with `isActive: true` heartbeats; what the official client and
+    another user see meanwhile; how soon the status falls back after the heartbeats stop and after
+    the endpoint is deleted.
+25. The presence token for an account signed in through the sign-in page (no WAM, item 2): whether
+    `grant_type=refresh_token` answers the scope `https://presence.teams.microsoft.com/.default`.
 
 ## Live results
 
@@ -2017,6 +2129,64 @@ names another account. Nothing here contains a token, tenant id, user id or acco
       hit's own id (it differed from `InternetMessageId` in every case).
     - The module's decoder had read `ItemId` as the id and failed on it; it now takes the id from
       `InternetMessageId` and the conversation from `ClientThreadId`.
+
+23. **Presence: reading and setting the user's status** (2026-11-27, section 12, "Needs live
+    capture" 20-23; the owner's account, the owner present and in a call at the time). A scratch WAM
+    probe as in item 1 (`windows` 0.62, `ureq`), printing only status codes, key names, enum values and
+    times relative to now. The status and the note were put back as they were before the run.
+    - Tokens: WAM gave a token for `https://presence.teams.microsoft.com/.default` silently
+      (`aud` the presence resource, `scp` `PresenceRW`). `regionGtms.unifiedPresence` was
+      `https://presence.teams.microsoft.com` and `regionGtms.presenceUPS` a path on the Teams host,
+      `https://teams.microsoft.com/ups/<geo>`.
+    - `POST v1/presence/getpresence/` for the user's own MRI: HTTP 200 on both bases and with either
+      token (the presence one or the middle tier's). No request of this item was redirected.
+    - The answer is an array of one `{mri, etag, etagMatch, status, presence}`, `status` `20000`;
+      `presence` had `availability`, `activity` (`Busy` / `InACall` during the call), `deviceType`,
+      `lastActiveTime`, `calendarData.isOutOfOffice`, `capabilities`, `sourceNetwork` and
+      `workLocation` (`location`, `expiry`, `locationSource`, `maxShared`). No `forcedAvailability` and
+      no `note` while none was set.
+    - `PUT v1/me/forceavailability/` with `{"availability":"Busy","desiredExpirationTime":<+10 min>}`,
+      the presence token, **no `x-ms-endpoint-id`**: HTTP 200, empty body. Three seconds later the read
+      had `availability` and `activity` `Busy` (the call's `InACall` was covered) and
+      `forcedAvailability: {availability, activity, expiry, publishTime}`, `expiry` the time asked for.
+    - The same with `{"availability":"Offline","activity":"OffWork",...}`: HTTP 200, the read
+      `Offline` / `OffWork`, forced.
+    - `PUT` with no body (`Content-Length: 0`): HTTP 200, empty body; the read was `Busy` / `InACall`
+      again with no `forcedAvailability`.
+    - `PUT v1/me/publishnote` with `{"message":"...<b>...</b> & ...","expiry":<+10 min>}`: HTTP 200,
+      empty body. The read had `note: {message, publishTime, expiry}`. The service had **removed the
+      tags** from the message (their text stayed) and stored `&` as `&amp;`: the message is HTML to
+      it. A client that wants `<` shown must send it escaped.
+    - `{"message":""}`: HTTP 200. The read then still has a `note`, with an empty `message` and an
+      `expiry` in the year 9999: an empty message is "no note".
+    - Not tried: a value the client never sends, a message past the limit, an expiry in the past.
+
+24. **Presence: staying active on an idle machine** (2026-11-27, section 12.3, "Needs live capture"
+    24; the same probe, the owner away from the machine, the official client running, no call). The
+    probe read the user's presence every 30 s next to the seconds since the last keyboard or mouse
+    input (`GetLastInputInfo`). Everything was put back at the end.
+    - Baseline: `Available` / `Available` up to 377 s without input, `AvailableIdle` / `Inactive` at
+      437 s. Later, at 787 s and with no endpoint of the probe, `Away` / `Away`.
+    - A forced `Available` (`PUT v1/me/forceavailability/`) at 440 s without input: the read turned to
+      `Available` / `Available` at once and stayed so to 650 s, when the machine got input again. In
+      a later run the same `PUT` at 460 s without input, with the read already `Away` / `Away`: HTTP
+      200, the read had `forcedAvailability` (`Available`, the expiry asked for) but stayed
+      `Away` / `Away` for the 90 s watched. So a forced `Available` covers `AvailableIdle` but **not
+      `Away`**: alone it does not keep the user active.
+    - An endpoint of the probe: `PUT v1/me/endpoints/` with
+      `{"id":<own uuid>,"availability":"Available","activity":"Available","activityReporting":"Direct","deviceType":"Desktop"}`
+      and `x-ms-endpoint-id`: **HTTP 201**, empty body. `POST v1/me/reportmyactivity/` with
+      `{"endpointId":<id>,"isActive":true}` every 120 s: HTTP 200, empty body, five times.
+    - With the last heartbeat at 425 s without input, and no forced status, the read stayed
+      `Available` / `Available` through 757 s without input: past the point where the baseline had gone
+      idle. So one `Direct` endpoint that reports itself active keeps the user `Available` while the
+      official client's machine is idle.
+    - After the last heartbeat the status held for 331 s and was `AvailableIdle` / `Inactive` at 361 s:
+      the service lets go about 5.5 to 6 minutes after the last heartbeat.
+    - `DELETE v1/me/endpoints/<id>`: HTTP 200, empty body; the read right after was `Away` / `Away`,
+      what the official client's endpoint had by then.
+    - Not looked at: what the official client's own window and another user showed meanwhile (the
+      read is the service's aggregate, which is what both get).
 
 All checks in items 1-4, 7-12, 20 and 22 were read-only: no endpoint registration, no property write, no Trouter
 connection. Apart from the slip noted in item 9, values printed during the checks were limited to

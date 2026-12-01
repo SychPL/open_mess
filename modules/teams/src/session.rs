@@ -15,6 +15,8 @@ pub const MCPS_SCOPE: &str = "6bc3b958-689b-49f5-9006-36d165f30e00/.default";
 /// The calling recording resource, an application id too: the captions bot takes its token in the
 /// `start` command and when it is added (docs 10.8; spec 2026-11-04-captions-archive, 4.3).
 pub const RECORDING_SCOPE: &str = "4580fd1d-e5a3-4f56-9ad1-aab0e3bf8f76/.default";
+/// The presence service; WAM gives it silently ("Live results" 23).
+pub const PRESENCE_SCOPE: &str = "https://presence.teams.microsoft.com/.default";
 
 /// A token is renewed this long before it expires.
 pub(crate) const RENEW_BEFORE_MS: i64 = 5 * 60 * 1000;
@@ -174,6 +176,7 @@ mod tests {
             middle_tier: None,
             search: None,
             mcp_service: None,
+            presence: None,
         };
         Session::new(claims(TOKEN).unwrap(), directory)
     }

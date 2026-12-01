@@ -45,6 +45,13 @@ const MIGRATIONS: &[&str] = &[
     "CREATE TABLE trigger_recordings (rule TEXT NOT NULL, recording TEXT NOT NULL, state TEXT NOT NULL, at_ms INTEGER NOT NULL,
          PRIMARY KEY (rule, recording, state));
      CREATE INDEX trigger_recordings_at ON trigger_recordings (at_ms);",
+    // spec 2026-11-27-set-status, 3.4: accounts whose status open_mess keeps active. A build of
+    // the set_status branch from before main's trigger_recordings ran this migration in the slot
+    // above, so both tables are created here only if missing.
+    "CREATE TABLE IF NOT EXISTS keep_active (account TEXT PRIMARY KEY, until_ms INTEGER);
+     CREATE TABLE IF NOT EXISTS trigger_recordings (rule TEXT NOT NULL, recording TEXT NOT NULL, state TEXT NOT NULL, at_ms INTEGER NOT NULL,
+         PRIMARY KEY (rule, recording, state));
+     CREATE INDEX IF NOT EXISTS trigger_recordings_at ON trigger_recordings (at_ms);",
 ];
 
 /// Configuration and state in `state.sqlite3`.
@@ -170,6 +177,29 @@ mod tests {
         assert!(matches!(Store::open(&path), Err(Error::SchemaTooNew { found: 99, .. })));
         assert_eq!(read_port(&path).unwrap(), 7400);
         assert_eq!(rusqlite::Connection::open(&path).unwrap().pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 99);
+    }
+
+    #[test]
+    fn a_database_with_keep_active_in_the_trigger_recordings_slot_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite3");
+        // What a build of the set_status branch from before the merge of main left behind.
+        let keep_active = MIGRATIONS.len() - 1;
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            for sql in &MIGRATIONS[..keep_active - 1] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.execute_batch("CREATE TABLE keep_active (account TEXT PRIMARY KEY, until_ms INTEGER);").unwrap();
+            conn.execute("INSERT INTO keep_active (account, until_ms) VALUES ('a', NULL)", []).unwrap();
+            conn.pragma_update(None, "user_version", i64::try_from(keep_active).unwrap()).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let rows: i64 = store.conn().query_row("SELECT COUNT(*) FROM keep_active", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1);
+        store.conn().execute("INSERT INTO trigger_recordings (rule, recording, state, at_ms) VALUES ('r', 'x', 's', 1)", []).unwrap();
+        // A fresh database runs both migrations in order.
+        Store::open(&dir.path().join("fresh.sqlite3")).unwrap();
     }
 
     #[test]

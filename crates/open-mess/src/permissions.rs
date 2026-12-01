@@ -82,13 +82,20 @@ pub fn autonomous_anywhere(store: &Store, account: &str) -> Result<bool, Error> 
         || store.conn().query_row(any, [account, Write::Autonomous.name()], |row| row.get(0))?)
 }
 
-/// Sets the permissions of an account (`conversation` None) or of one of its conversations.
+/// Sets the permissions of an account (`conversation` None) or of one of its conversations. An
+/// account's writing set to `never` turns its `keep_active` off in the same transaction (spec
+/// 2026-11-27-set-status, 3.4), whether its module runs or not.
 pub fn set(store: &Store, account: &str, conversation: Option<&str>, read: bool, write: Write) -> Result<(), Error> {
-    store.conn().execute(
+    let tx = store.conn().unchecked_transaction()?;
+    tx.execute(
         "INSERT INTO permissions (account, conversation, read, write) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (account, conversation) DO UPDATE SET read = excluded.read, write = excluded.write",
         (account, conversation.unwrap_or_default(), read, write.name()),
     )?;
+    if conversation.is_none() && write == Write::Never {
+        tx.execute("DELETE FROM keep_active WHERE account = ?1", [account])?;
+    }
+    tx.commit()?;
     Ok(())
 }
 

@@ -55,6 +55,8 @@ windows-future = "0.3.2"
 
 [dev-dependencies]
 axum = "0.8.9"
+# Times of the status tests (`until`); the version the core uses.
+chrono = { version = "0.4.45", default-features = false, features = ["alloc", "clock"] }
 open-mess-host = { path = ".", features = ["test-support"] }
 # The far end of the media tests: a certificate with the key and hash Teams uses (P-384, SHA-256).
 rtc = "0.21.1"

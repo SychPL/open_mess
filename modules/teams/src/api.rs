@@ -18,7 +18,7 @@ use crate::http::{HttpRequest, SecretString};
 use crate::oauth::{self, OauthError};
 use crate::poll;
 use crate::retry::{self, GiveUpReason, Retry};
-use crate::session::{self, AUTHSVC_SCOPE, CHAT_SCOPE, Claims, MCPS_SCOPE, RECORDING_SCOPE, SEARCH_SCOPE, Session, Source};
+use crate::session::{self, AUTHSVC_SCOPE, CHAT_SCOPE, Claims, MCPS_SCOPE, PRESENCE_SCOPE, RECORDING_SCOPE, SEARCH_SCOPE, Session, Source};
 
 /// The secret key of an account's refresh token (spec 2026-11-20-teams-sign-in-without-wam, 4.3.2).
 const REFRESH_KEY: &str = "refresh-token";
@@ -92,6 +92,8 @@ pub enum Service {
     Media,
     /// A meeting's artifacts (docs 9.3).
     Mcps,
+    /// The user's status (docs 12).
+    Presence,
 }
 
 impl Service {
@@ -100,6 +102,7 @@ impl Service {
             Service::Chat | Service::Media => CHAT_SCOPE,
             Service::Search => SEARCH_SCOPE,
             Service::Mcps => MCPS_SCOPE,
+            Service::Presence => PRESENCE_SCOPE,
         }
     }
 }
@@ -182,7 +185,7 @@ fn sign_in_page() -> Result<Session, ModuleError> {
 /// A request to the token endpoint: the access token, its claims (with an expiry, from the answer
 /// if the token has none) and the refresh token the answer holds. No bearer.
 fn token_call(form: &[u8], need_refresh: bool) -> Result<(String, Claims, Option<SecretString>), ModuleError> {
-    let response = exchange(&oauth::token_request(form.to_vec()), None, false, false)?;
+    let response = exchange(&oauth::token_request(form.to_vec()), None, false, Mode::Read)?;
     let tokens = oauth::token_response(response.status, &response.body, need_refresh).map_err(oauth_failed)?;
     let token = tokens.access.expose().to_string();
     let mut claims = session::claims(&token).ok_or_else(|| ModuleError::Incompatible("the token from Microsoft names no account".to_string()))?;
@@ -298,7 +301,7 @@ fn establish(token: String, claims: Claims, source: Source) -> Result<Session, M
 }
 
 fn authorize(token: &str) -> Result<authsvc::Session, ModuleError> {
-    let response = exchange(&authsvc::request(), Some(token), false, false)?;
+    let response = exchange(&authsvc::request(), Some(token), false, Mode::Read)?;
     match response.status {
         200..=299 => {}
         401 | 403 => return Err(ModuleError::AuthRequired(format!("Teams refused the account (HTTP {})", response.status))),
@@ -324,14 +327,14 @@ pub fn middle_tier(session: &mut Session, req: &HttpRequest) -> Result<Vec<u8>, 
     if session.skype(now_ms(), true).is_none() {
         reauthorize(session, &token)?;
     }
-    let first = exchange(&with_skype(session, req)?, Some(&token), false, false)?;
+    let first = exchange(&with_skype(session, req)?, Some(&token), false, Mode::Read)?;
     if first.status != 401 {
         return ok(first);
     }
     let claims = header(&first.headers, "www-authenticate").and_then(session::challenge_claims);
     let token = renew(session, AUTHSVC_SCOPE, claims.as_deref())?;
     reauthorize(session, &token)?;
-    let second = exchange(&with_skype(session, req)?, Some(&token), false, false)?;
+    let second = exchange(&with_skype(session, req)?, Some(&token), false, Mode::Read)?;
     if second.status == 401 {
         return Err(ModuleError::AuthRequired("the service refused a new token".to_string()));
     }
@@ -347,13 +350,13 @@ pub fn conversation(session: &mut Session, req: &HttpRequest, write: bool) -> Re
         let token = token(session, AUTHSVC_SCOPE)?;
         reauthorize(session, &token)?;
     }
-    let first = exchange(&with_skype(session, req)?, None, false, write)?;
+    let first = exchange(&with_skype(session, req)?, None, false, if write { Mode::Write } else { Mode::Read })?;
     if first.status != 401 {
         return Ok(first);
     }
     let token = renew(session, AUTHSVC_SCOPE, None)?;
     reauthorize(session, &token)?;
-    let second = exchange(&with_skype(session, req)?, None, false, write)?;
+    let second = exchange(&with_skype(session, req)?, None, false, if write { Mode::Write } else { Mode::Read })?;
     if second.status == 401 {
         return Err(ModuleError::AuthRequired("the service refused a new skype token".to_string()));
     }
@@ -379,7 +382,7 @@ pub fn bot_command(session: &mut Session, req: &HttpRequest) -> Result<http::Res
         let authsvc = self::token(session, AUTHSVC_SCOPE)?;
         reauthorize(session, &authsvc)?;
     }
-    exchange(&with_skype(session, req)?, Some(&token), false, true)
+    exchange(&with_skype(session, req)?, Some(&token), false, Mode::Write)
 }
 
 fn with_skype(session: &Session, req: &HttpRequest) -> Result<HttpRequest, ModuleError> {
@@ -444,14 +447,41 @@ fn renew(session: &mut Session, scope: &str, claims: Option<&str>) -> Result<Str
 /// second 401 means signing in again (spec 9.1). A write the service may have taken is never sent
 /// again: it ends `uncertain` (spec 8.5).
 pub fn send(session: &mut Session, service: Service, req: &HttpRequest, write: bool) -> Result<http::Response, ModuleError> {
+    send_as(session, service, req, if write { Mode::Write } else { Mode::Read })
+}
+
+/// A request to the presence service (spec 2026-11-27-set-status, 3.3): every one can be sent
+/// again, so 429 and 5xx are retried as for a read, but a `PUT` or `DELETE` whose answer did not
+/// arrive may have changed the status. The status is not the account's session: a token the
+/// presence service is refused, or refuses, is the platform's error, never a sign-in.
+pub fn presence(session: &mut Session, req: &HttpRequest) -> Result<http::Response, ModuleError> {
+    let mode = if req.method == "POST" && req.url.contains("/getpresence/") { Mode::Read } else { Mode::Idempotent };
+    send_as(session, Service::Presence, req, mode).map_err(|e| match e {
+        ModuleError::AuthRequired(_) => ModuleError::Platform("status is not available for this account".to_string()),
+        e => e,
+    })
+}
+
+/// How a request may be repeated and what a missing answer means.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Read,
+    /// Never sent again after the service may have taken it.
+    Write,
+    /// Retried like a read; a missing answer is uncertain, like a write's.
+    Idempotent,
+}
+
+fn send_as(session: &mut Session, service: Service, req: &HttpRequest, mode: Mode) -> Result<http::Response, ModuleError> {
     let scope = service.scope();
-    let first = exchange(req, Some(&token(session, scope)?), service == Service::Chat, write)?;
+    let redirects = matches!(service, Service::Chat | Service::Presence);
+    let first = exchange(req, Some(&token(session, scope)?), redirects, mode)?;
     if first.status != 401 {
         return Ok(first);
     }
     let claims = header(&first.headers, "www-authenticate").and_then(session::challenge_claims);
     let token = renew(session, scope, claims.as_deref())?;
-    let second = exchange(req, Some(&token), service == Service::Chat, write)?;
+    let second = exchange(req, Some(&token), redirects, mode)?;
     if second.status == 401 {
         return Err(ModuleError::AuthRequired("the service refused a new token".to_string()));
     }
@@ -464,11 +494,11 @@ pub fn send(session: &mut Session, service: Service, req: &HttpRequest, write: b
 /// 2026-10-28-meetings-transcripts, 4.2).
 pub fn sharepoint(session: &mut Session, origin: &str, req: &HttpRequest) -> Result<Vec<u8>, ModuleError> {
     let scope = format!("{origin}/.default");
-    let mut response = exchange(req, Some(&token(session, &scope)?), false, false)?;
+    let mut response = exchange(req, Some(&token(session, &scope)?), false, Mode::Read)?;
     if response.status == 401 {
         let claims = header(&response.headers, "www-authenticate").and_then(session::challenge_claims);
         let token = renew(session, &scope, claims.as_deref())?;
-        response = exchange(req, Some(&token), false, false)?;
+        response = exchange(req, Some(&token), false, Mode::Read)?;
     }
     match response.status {
         401 | 403 => Err(ModuleError::Platform("access to this transcript was refused".to_string())),
@@ -500,7 +530,7 @@ pub fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str
 /// a write only after a 429, which the service did not take. `token` goes as the bearer, if any.
 /// `redirects`: follow the chat service's regional redirects, a 404 with `Location` on the same
 /// host (docs 3.1).
-fn exchange(req: &HttpRequest, token: Option<&str>, redirects: bool, write: bool) -> Result<http::Response, ModuleError> {
+fn exchange(req: &HttpRequest, token: Option<&str>, redirects: bool, mode: Mode) -> Result<http::Response, ModuleError> {
     let mut url = req.url.clone();
     let (mut attempt, mut hops) = (0u8, 0u8);
     loop {
@@ -518,7 +548,7 @@ fn exchange(req: &HttpRequest, token: Option<&str>, redirects: bool, write: bool
             headers.push(("x-ms-request-priority".to_string(), "20".to_string()));
         }
         let request = http::Request { method: req.method.clone(), url: url.clone(), headers, body: req.body.clone() };
-        let response = http::fetch(&request).map_err(|e| transport(&e, write))?;
+        let response = http::fetch(&request).map_err(|e| transport(&e, mode != Mode::Read))?;
         if redirects
             && response.status == 404
             && let Some(location) = header(&response.headers, "location")
@@ -532,7 +562,7 @@ fn exchange(req: &HttpRequest, token: Option<&str>, redirects: bool, write: bool
         }
         let status = response.status;
         // A 5xx may come after the service took the write, whatever its Retry-After says.
-        if write && (500..=599).contains(&status) {
+        if mode == Mode::Write && (500..=599).contains(&status) {
             return Err(ModuleError::Uncertain(format!("the service failed (HTTP {status})")));
         }
         match retry::decide(status, header(&response.headers, "retry-after"), attempt, now_ms()) {

@@ -42,6 +42,8 @@ pub fn call(account: &str, tool: &str, args_json: &str) -> Result<String, Module
         "send" => send,
         "edit_message" => edit_message,
         "react" => react,
+        "get_status" => crate::status::get_status,
+        "set_status" => crate::status::set_status,
         "list_meetings" => list_meetings,
         "get_transcript" => get_transcript,
         "list_calls" => crate::live::list_calls,

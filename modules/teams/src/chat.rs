@@ -468,6 +468,7 @@ mod tests {
             middle_tier: None,
             search: None,
             mcp_service: None,
+            presence: None,
         }
     }
 

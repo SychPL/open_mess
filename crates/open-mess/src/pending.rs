@@ -14,6 +14,10 @@
 //! waits for the user, `autonomous` or not, and its approval binds to the conversation and its
 //! title (a meeting's participants change while it runs) and to the tool as its module declared it:
 //! a module replaced meanwhile runs only the very tool the approval showed.
+//!
+//! `set_status` makes an account's action (spec 2026-11-27-set-status, 3.2 and 3.4): under the
+//! account's write permission, with no conversation or target, its approval binds to its exact
+//! arguments. Its `keep_active` is a row of the `keep_active` table, which a clock here beats.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -23,14 +27,17 @@ use open_mess_host::{HostError, ModuleError, ModuleHandle, Target, ToolDecl};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::sync::watch;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use crate::Error;
-use crate::accounts::{Account, Accounts, RunningWrite};
+use crate::accounts::{Account, Accounts, REMOVING, RunningWrite};
 use crate::permissions::{self, Write};
 use crate::tools::{ToolError, extra, find, module, within};
 use crate::update::probation;
 
+/// How often `keep_active` beats: the official client's `presencePostHeartbeatIntervalInMs`
+/// (docs/protocols/teams.md 12.3); the service lets go about 6 minutes after the last beat.
+pub const KEEP_ACTIVE_EVERY: Duration = Duration::from_secs(120);
 /// How long an action waits for the user's approval.
 pub const APPROVAL_TTL: Duration = Duration::from_secs(10 * 60);
 /// Actions waiting for approval per account; more is an error, so a loop can't bury the user.
@@ -51,6 +58,8 @@ pub enum Kind {
     Send,
     Edit,
     React,
+    /// `set_status`: the account's status, no conversation.
+    Status,
     /// A module's own write tool, by its full name (`teams_join_captions`).
     ModuleTool(String),
 }
@@ -65,13 +74,14 @@ impl Kind {
             Kind::Send => "send",
             Kind::Edit => "edit",
             Kind::React => "react",
+            Kind::Status => "set_status",
             Kind::ModuleTool(name) => name,
         }
     }
 
     /// The core write tool that makes it.
     pub fn for_tool(tool: &str) -> Option<Kind> {
-        [Kind::Send, Kind::Edit, Kind::React].into_iter().find(|kind| kind.tool() == tool)
+        [Kind::Send, Kind::Edit, Kind::React, Kind::Status].into_iter().find(|kind| kind.tool() == tool)
     }
 
     /// The module's tool that runs it.
@@ -80,6 +90,7 @@ impl Kind {
             Kind::Send => "send",
             Kind::Edit => "edit_message",
             Kind::React => "react",
+            Kind::Status => "set_status",
             Kind::ModuleTool(name) => name,
         }
     }
@@ -89,7 +100,7 @@ impl Kind {
         let key = match self {
             Kind::Send => "reply_to",
             Kind::Edit | Kind::React => "message",
-            Kind::ModuleTool(_) => return None,
+            Kind::Status | Kind::ModuleTool(_) => return None,
         };
         args.get(key).and_then(Value::as_str)
     }
@@ -105,7 +116,7 @@ impl Kind {
         if let Some(name) = column.strip_prefix(MODULE_TOOL) {
             return Ok(Kind::ModuleTool(name.to_string()));
         }
-        [Kind::Send, Kind::Edit, Kind::React].into_iter().find(|kind| kind.name() == column).ok_or_else(|| bad_row("kind", column))
+        [Kind::Send, Kind::Edit, Kind::React, Kind::Status].into_iter().find(|kind| kind.name() == column).ok_or_else(|| bad_row("kind", column))
     }
 }
 
@@ -201,11 +212,20 @@ pub struct Pending {
     changed: watch::Sender<()>,
     /// On while an update's new version is checked: no decision is taken.
     probation: probation::Flag,
+    /// Held by every change of `keep_active` and every beat, row and module call together, so the
+    /// row says what the module did last (spec 2026-11-27-set-status, 3.4).
+    keep_active: AsyncMutex<()>,
 }
 
 impl Pending {
     pub fn new(accounts: Arc<Accounts>) -> Pending {
-        Pending { accounts, waiting: Mutex::new(Vec::new()), changed: watch::Sender::new(()), probation: probation::Flag::default() }
+        Pending {
+            accounts,
+            waiting: Mutex::new(Vec::new()),
+            changed: watch::Sender::new(()),
+            probation: probation::Flag::default(),
+            keep_active: AsyncMutex::new(()),
+        }
     }
 
     /// At daemon start: actions left waiting expire (their previews are gone), and actions that
@@ -218,7 +238,7 @@ impl Pending {
         )?;
         store.conn().execute(
             "UPDATE pending SET state = 'uncertain', args = '', detail = ?1 WHERE state = 'approved'",
-            [format!("open_mess stopped while running it; {CHECK}")],
+            [format!("open_mess stopped while running it; {CHECK_ANY}")],
         )?;
         Ok(())
     }
@@ -250,6 +270,9 @@ impl Pending {
         if let Kind::ModuleTool(name) = &kind {
             return Err(ToolError::UnknownTool(name.clone()));
         }
+        if kind == Kind::Status {
+            return self.create_status(account, args).await;
+        }
         let account = find(&self.accounts, account)?;
         let write = permissions::effective(&self.accounts.store(), &account.id, Some(conversation)).map_err(failed)?.write;
         match write {
@@ -267,6 +290,33 @@ impl Pending {
                 let target = within(&account.module, handle.describe_target(&account.module_account, conversation, kind.message(&args))).await?;
                 let action = self.insert(&account, conversation, &kind, &args, &fingerprint(&target), State::Waiting, Some(&handle))?;
                 self.previews().push(preview(&action, kind, &account, &args, target, None));
+                self.changed.send_replace(());
+                Ok(Outcome { action, state: State::Waiting, detail: None })
+            }
+        }
+    }
+
+    /// `set_status`'s action, under the account's own write permission (spec 2026-11-27-set-status,
+    /// 3.2): run at once, left waiting with its exact arguments, or refused. A waiting one needs the
+    /// account's module running now, as `send`'s does.
+    async fn create_status(&self, account: &str, args: Value) -> Result<Outcome, ToolError> {
+        let account = find(&self.accounts, account)?;
+        // Bound first: the store's lock is not held across the module call.
+        let write = permissions::effective(&self.accounts.store(), &account.id, None).map_err(failed)?.write;
+        match write {
+            Write::Never => Err(ToolError::NotAllowed(STATUS_NOT_ALLOWED.into())),
+            Write::Autonomous => {
+                let action = self.insert(&account, "", &Kind::Status, &args, "", State::Approved, None)?;
+                let (state, detail) = self.execute(&action).await.map_err(failed)?;
+                Ok(Outcome { action, state, detail })
+            }
+            Write::Confirm => {
+                if self.count_waiting(&account.id)? >= MAX_WAITING {
+                    return Err(too_many());
+                }
+                let handle = module(&self.accounts, &account)?;
+                let action = self.insert(&account, "", &Kind::Status, &args, STATUS_FINGERPRINT, State::Waiting, Some(&handle))?;
+                self.previews().push(status_preview(&action, &account, &args));
                 self.changed.send_replace(());
                 Ok(Outcome { action, state: State::Waiting, detail: None })
             }
@@ -464,6 +514,9 @@ impl Pending {
     }
 
     async fn run(&self, row: &Row, kind: Kind) -> (State, Option<String>) {
+        if kind == Kind::Status {
+            return self.run_status(row).await;
+        }
         let account = match find(&self.accounts, &row.account) {
             Ok(account) => account,
             Err(_) => return (State::Failed, Some("the account was removed".into())),
@@ -513,6 +566,155 @@ impl Pending {
                 (State::Uncertain, Some(format!("module {module_name} did not answer in time; {CHECK}")))
             }
             Ok(Err(err)) => (State::Failed, Some(format!("module {module_name}: {err}"))),
+        }
+    }
+
+    /// Runs an approved `set_status` (spec 2026-11-27-set-status, 3.2 and 3.4): not when its own
+    /// `until` has passed or the account's writing was turned off; a `keep_active` change under
+    /// [`Pending::keep_active`], its row changed with the module's call.
+    async fn run_status(&self, row: &Row) -> (State, Option<String>) {
+        let args = serde_json::from_str::<Value>(&row.args).unwrap_or_default();
+        let passed = args.get("until").and_then(Value::as_str).and_then(until_ms).is_some_and(|until| until <= now_ms());
+        if passed {
+            return (State::Voided, Some(UNTIL_PASSED.into()));
+        }
+        let account = match find(&self.accounts, &row.account) {
+            Ok(account) => account,
+            Err(_) => return (State::Failed, Some("the account was removed".into())),
+        };
+        match permissions::effective(&self.accounts.store(), &account.id, None) {
+            Err(err) => return (State::Failed, Some(format!("cannot check the write permission: {err}"))),
+            Ok(effective) if effective.write == Write::Never => return (State::Voided, Some(STATUS_WRITING_OFF.into())),
+            Ok(_) => {}
+        }
+        let keep = args.get("keep_active").and_then(Value::as_bool);
+        let _lock = match keep {
+            Some(_) => Some(self.keep_active.lock().await),
+            None => None,
+        };
+        match keep {
+            // Off from here on, whatever the module answers.
+            Some(false) => {
+                let _ = self.accounts.store().conn().execute("DELETE FROM keep_active WHERE account = ?1", [&account.id]);
+            }
+            // The row goes in before the module's call: removing the account or refusing its writing
+            // meanwhile deletes it, which the check after the call sees.
+            Some(true) => {
+                let until = args.get("until").and_then(Value::as_str).and_then(until_ms);
+                let kept = self.accounts.store().conn().execute(KEEP_ACTIVE_INSERT, rusqlite::params![account.id, until, REMOVING]);
+                if !kept.is_ok_and(|rows| rows == 1) {
+                    return (State::Voided, Some(KEEP_ACTIVE_REFUSED.into()));
+                }
+            }
+            None => {}
+        }
+        let outcome = self.call_status(&account, &row.args).await;
+        if keep != Some(true) {
+            return outcome;
+        }
+        let still = self.keep_active(&account.id).is_ok_and(|until| until.is_some());
+        if outcome.0 == State::Done && still {
+            return outcome;
+        }
+        // Failed, uncertain, or the row went meanwhile: nothing keeps beating, and the endpoint goes.
+        let _ = self.accounts.store().conn().execute("DELETE FROM keep_active WHERE account = ?1", [&account.id]);
+        let _ = self.call_status(&account, KEEP_ACTIVE_OFF).await;
+        match outcome.0 {
+            State::Done => (State::Voided, Some(KEEP_ACTIVE_REFUSED.into())),
+            _ => outcome,
+        }
+    }
+
+    /// The account's module's `set_status` with `args`, as a write's call ends.
+    async fn call_status(&self, account: &Account, args: &str) -> (State, Option<String>) {
+        let handle = match module(&self.accounts, account) {
+            Ok(handle) => handle,
+            Err(err) => return (State::Failed, Some(err.to_string())),
+        };
+        let module_name = &account.module;
+        match tokio::time::timeout(CALL_TIMEOUT, handle.call(&account.module_account, "set_status", args)).await {
+            Ok(Ok(_)) => (State::Done, None),
+            Ok(Err(HostError::Module(ModuleError::Uncertain(why)))) => {
+                (State::Uncertain, Some(format!("module {module_name}: {why}; {CHECK_STATUS}")))
+            }
+            Ok(Err(HostError::Module(err))) => (State::Failed, Some(format!("module {module_name}: {err}"))),
+            Ok(Err(HostError::Timeout | HostError::Crashed(_))) | Err(_) => {
+                (State::Uncertain, Some(format!("module {module_name} did not answer in time; {CHECK_STATUS}")))
+            }
+            Ok(Err(err)) => (State::Failed, Some(format!("module {module_name}: {err}"))),
+        }
+    }
+
+    /// Whether `account` has `keep_active` on, and until when (spec 2026-11-27-set-status, 3.4);
+    /// a row past its `until` is off.
+    pub fn keep_active(&self, account: &str) -> Result<Option<Option<i64>>, Error> {
+        let until: Option<Option<i64>> =
+            self.accounts.store().conn().query_row("SELECT until_ms FROM keep_active WHERE account = ?1", [account], |row| row.get(0)).optional()?;
+        Ok(until.filter(|until| until.is_none_or(|until| until > now_ms())))
+    }
+
+    /// Tells the module to end `keep_active` at once, best effort, after the row went with writing
+    /// set to never (spec 2026-11-27-set-status, 3.4): the status comes back without waiting for the
+    /// service to let the endpoint go. A no-op outside the runtime or while the row is back.
+    pub fn keep_active_off(self: &Arc<Self>, account: &str) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let (pending, id) = (Arc::clone(self), account.to_owned());
+        runtime.spawn(async move {
+            let _lock = pending.keep_active.lock().await;
+            if pending.keep_active(&id).ok().flatten().is_some() {
+                return;
+            }
+            let Some(account) = pending.accounts.get(&id).ok().flatten() else { return };
+            if pending.accounts.effective_state(&account) != ONLINE {
+                return;
+            }
+            let Some(_running) = pending.accounts.module_writes().start() else { return };
+            let _ = pending.call_status(&account, KEEP_ACTIVE_OFF).await;
+        });
+    }
+
+    /// Beats every account with `keep_active` on, then waits `every`, for the daemon's lifetime.
+    pub async fn keep_active_clock(self: Arc<Self>, every: Duration) {
+        loop {
+            tokio::time::sleep(every).await;
+            self.beat().await;
+        }
+    }
+
+    /// One round of the clock (spec 2026-11-27-set-status, 3.4): a row past its `until`, of an
+    /// account gone or with writing off is deleted (the module told to stop where it can be); an
+    /// online account with a running module gets one beat; any other keeps its row for later.
+    pub async fn beat(&self) {
+        let rows: Vec<String> = {
+            let store = self.accounts.store();
+            let Ok(mut statement) = store.conn().prepare("SELECT account FROM keep_active ORDER BY account") else { return };
+            statement.query_map([], |row| row.get(0)).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
+        };
+        for id in rows {
+            let _lock = self.keep_active.lock().await;
+            // Looked up again under the lock: the row may have gone meanwhile.
+            let until: Option<Option<i64>> =
+                self.accounts.store().conn().query_row("SELECT until_ms FROM keep_active WHERE account = ?1", [&id], |row| row.get(0)).ok();
+            let Some(until) = until else { continue };
+            let account = self.accounts.get(&id).ok().flatten().filter(|account| account.state != REMOVING);
+            let never = permissions::effective(&self.accounts.store(), &id, None).map_or(true, |effective| effective.write == Write::Never);
+            let passed = until.is_some_and(|until| until <= now_ms());
+            if account.is_none() || never || passed {
+                let _ = self.accounts.store().conn().execute("DELETE FROM keep_active WHERE account = ?1", [&id]);
+                if let Some(account) = account.filter(|account| self.accounts.effective_state(account) == ONLINE)
+                    && let Some(_running) = self.accounts.module_writes().start()
+                {
+                    let _ = self.call_status(&account, KEEP_ACTIVE_OFF).await;
+                }
+                continue;
+            }
+            let Some(account) = account.filter(|account| self.accounts.effective_state(account) == ONLINE) else { continue };
+            // Not while the modules change: the next round beats.
+            let Some(_running) = self.accounts.module_writes().start() else { continue };
+            let (state, _) = self.call_status(&account, KEEP_ACTIVE_ON).await;
+            if state != State::Done {
+                tracing::warn!(target: "open_mess::pending", module = %account.module, state = state.name(), "keep_active beat failed");
+            }
         }
     }
 
@@ -590,6 +792,63 @@ const TOOL_CHANGED: &str = "the module's tool changed after the approval; nothin
 pub(crate) const MODULES_CHANGING: &str = "the modules are being updated or reloaded; nothing was done - try again shortly";
 const NOT_ALLOWED: &str = "writing to this conversation is not allowed any more; nothing was sent";
 const CHECK: &str = "it may have reached the platform - check the conversation before trying again";
+const CHECK_ANY: &str = "it may have reached the platform - check the conversation or the status before trying again";
+const CHECK_STATUS: &str = "it may have reached the platform - check with get_status before trying again";
+const STATUS_NOT_ALLOWED: &str = "changing this account's status is not allowed";
+const STATUS_WRITING_OFF: &str = "changing this account's status is not allowed any more; nothing was changed";
+const UNTIL_PASSED: &str = "the time in until has passed; nothing was changed";
+const KEEP_ACTIVE_REFUSED: &str = "writing was turned off or the account was removed meanwhile; keep_active is off";
+/// What a waiting `set_status` binds to: its exact arguments, kept with it (spec 3.2).
+const STATUS_FINGERPRINT: &str = "status";
+const KEEP_ACTIVE_ON: &str = r#"{"keep_active":true}"#;
+const KEEP_ACTIVE_OFF: &str = r#"{"keep_active":false}"#;
+const ONLINE: &str = "online";
+/// A `keep_active` row, only for an account that is there and may write (spec 3.4).
+const KEEP_ACTIVE_INSERT: &str = "INSERT INTO keep_active (account, until_ms) SELECT ?1, ?2
+     WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ?1 AND state <> ?3)
+     AND COALESCE((SELECT write FROM permissions WHERE account = ?1 AND conversation = ''), 'confirm') <> 'never'
+     ON CONFLICT (account) DO UPDATE SET until_ms = excluded.until_ms";
+
+/// An RFC 3339 time as epoch milliseconds.
+fn until_ms(text: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(text).ok().map(|at| at.timestamp_millis())
+}
+
+/// What a waiting `set_status` shows: one line per argument, the message last (spec 3.2).
+fn status_preview(action: &str, account: &Account, args: &Value) -> Preview {
+    let arg = |key: &str| args.get(key).and_then(Value::as_str);
+    let mut lines = Vec::new();
+    if let Some(availability) = arg("availability") {
+        lines.push(format!("availability: {availability}"));
+    }
+    match args.get("keep_active").and_then(Value::as_bool) {
+        Some(true) => lines.push(format!("keep_active: on until {}", arg("until").unwrap_or("turned off"))),
+        Some(false) => lines.push("keep_active: off".into()),
+        None => {
+            if let Some(until) = arg("until") {
+                lines.push(format!("until: {until}"));
+            }
+        }
+    }
+    match arg("message") {
+        Some("") => lines.push("message: (cleared)".into()),
+        Some(message) => lines.push(format!("message: {message}")),
+        None => {}
+    }
+    Preview {
+        action: action.into(),
+        kind: Kind::Status,
+        account: format!("{} ({})", account.display_name, account.id),
+        conversation_title: String::new(),
+        participants: Vec::new(),
+        text: Some(lines.join("\n")),
+        reaction: None,
+        target_text: None,
+        target_cut: false,
+        description: None,
+        arguments: Vec::new(),
+    }
+}
 
 fn failed(err: impl std::fmt::Display) -> ToolError {
     ToolError::Failed(err.to_string())

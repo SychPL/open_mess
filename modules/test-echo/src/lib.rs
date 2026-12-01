@@ -18,6 +18,13 @@
 //! `[id, name]` pairs, `{"text"}` for any message, `{"title"}`), else participant "p1" (Pat),
 //! "message <id>" and the title "Echo <conversation>"; for conversation "slow" it is busy for 1 s
 //! first.
+//! `set_status` (spec 2026-11-27-set-status) appends to "writes" like the other writes (so the tool
+//! `writes` counts keep_active beats too) and, unless it is a `keep_active` call, keeps its arguments
+//! as the account's status; a `message` of "fail" or "uncertain" ends it as for `text` above, and
+//! after the tool `status-slow` every `set_status` is busy for 1 s first; after the tool
+//! `status-fail` every `keep_active: true` fails as for "fail". `get_status` returns that
+//! status as a status read (`forced` when an availability other than auto was set); for account
+//! "odd" the result has an unknown field, for "odd-value" an unknown availability.
 //! The `restore` export succeeds only for account "known", fails with a platform error for account
 //! "down" and for the first restore of account "flaky" (its later ones succeed), crashes the module
 //! for account "crash", and asks for a sign-in for any other; the `sign-in` export shows a device
@@ -251,6 +258,61 @@ mod guest {
                 }
             }
             "writes" => json!({ "items": stored("writes").as_array().cloned().unwrap_or_default() }),
+            "set_status" => {
+                if storage::get("status-slow").is_some() {
+                    let start = std::time::Instant::now();
+                    while start.elapsed() < std::time::Duration::from_secs(1) {
+                        std::hint::spin_loop();
+                    }
+                }
+                let mut writes = stored("writes").as_array().cloned().unwrap_or_default();
+                writes.push(json!({ "tool": tool, "account": account, "args": args }));
+                put("writes", &Value::from(writes))?;
+                match text("message").as_str() {
+                    "uncertain" => return Err(types::ModuleError::Uncertain("no answer from the server".to_string())),
+                    "fail" => return Err(types::ModuleError::Platform("refused".to_string())),
+                    _ => {}
+                }
+                if storage::get("status-fail").is_some() && args.get("keep_active") == Some(&Value::Bool(true)) {
+                    return Err(types::ModuleError::Platform("refused".to_string()));
+                }
+                if args.get("keep_active").is_none() {
+                    put(&format!("status:{account}"), &args)?;
+                }
+                json!({})
+            }
+            "status-slow" => {
+                put("status-slow", &json!(true))?;
+                json!({})
+            }
+            "status-fail" => {
+                put("status-fail", &json!(true))?;
+                json!({})
+            }
+            "get_status" => {
+                let status = stored(&format!("status:{account}"));
+                let set = status.get("availability").and_then(Value::as_str).filter(|a| *a != "auto");
+                let mut read = json!({ "availability": set.unwrap_or("unknown"), "forced": set.is_some() });
+                if let (Some(message), Value::Object(map)) = (status.get("message").and_then(Value::as_str).filter(|m| !m.is_empty()), &mut read) {
+                    map.insert("message".into(), message.into());
+                    map.insert("activity".into(), "In\u{202e}A<Call>".into());
+                }
+                if let (Some(until), Value::Object(map)) = (status.get("until").cloned(), &mut read) {
+                    map.insert("until".into(), until);
+                }
+                if let Value::Object(map) = &mut read {
+                    match account {
+                        "odd" => {
+                            map.insert("keep_active".into(), true.into());
+                        }
+                        "odd-value" => {
+                            map.insert("availability".into(), "focusing".into());
+                        }
+                        _ => {}
+                    }
+                }
+                read
+            }
             "list_calls" => {
                 let calls = stored(&format!("calls:{account}"));
                 if let Some(error) = calls.get("error").and_then(Value::as_str) {

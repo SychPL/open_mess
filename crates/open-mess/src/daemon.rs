@@ -390,6 +390,8 @@ fn start(
     });
     pending.recover()?;
     runtime.spawn(Arc::clone(&pending).sweep());
+    // spec 2026-11-27-set-status, 3.4: beats keep_active every 2 minutes, as the official client does.
+    runtime.spawn(Arc::clone(&pending).keep_active_clock(crate::pending::KEEP_ACTIVE_EVERY));
     approval::start(&runtime, Arc::clone(&pending), window.clone());
     let exit = Arc::new(Notify::new());
     // The built-in URL always parses; were it not to, there would be no updates, never no daemon.

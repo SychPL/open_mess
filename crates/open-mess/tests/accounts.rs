@@ -44,8 +44,8 @@ async fn routes_to_the_accounts_module() {
     assert_eq!(
         accounts,
         json!({"items": [
-            {"id": "test-echo:a", "module": "test-echo", "platform": "test", "display_name": "User a", "state": "online"},
-            {"id": "test-echo:b", "module": "test-echo", "platform": "test", "display_name": "User b", "state": "online"},
+            {"id": "test-echo:a", "module": "test-echo", "platform": "test", "display_name": "User a", "state": "online", "keep_active": false},
+            {"id": "test-echo:b", "module": "test-echo", "platform": "test", "display_name": "User b", "state": "online", "keep_active": false},
         ]})
     );
     let status = d.registry.call("status", json!({})).await.unwrap();

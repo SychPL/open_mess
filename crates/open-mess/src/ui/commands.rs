@@ -480,7 +480,13 @@ pub fn set_permissions(state: &UiState, account: &str, conversation: Option<Stri
     {
         return Err(i18n::pick("podaj identyfikator rozmowy", "enter a conversation id").into());
     }
-    permissions::set(&state.accounts.store(), account, conversation.as_deref(), read, write).map_err(text)
+    permissions::set(&state.accounts.store(), account, conversation.as_deref(), read, write).map_err(text)?;
+    // Also for a row past its until that the clock has not deleted yet: the module stops only an
+    // endpoint it published.
+    if conversation.is_none() && write == permissions::Write::Never {
+        state.pending.keep_active_off(account);
+    }
+    Ok(())
 }
 
 /// Removes a conversation's own permissions; the account's apply to it again.
