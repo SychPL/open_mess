@@ -577,6 +577,7 @@ impl Accounts {
             // Signed in again later, the account starts from the default permissions.
             store.conn().execute("DELETE FROM permissions WHERE account = ?1", [id])?;
             store.conn().execute("DELETE FROM pending WHERE account = ?1", [id])?;
+            store.conn().execute("DELETE FROM trigger_recordings WHERE rule IN (SELECT id FROM trigger_rules WHERE account = ?1)", [id])?;
             store.conn().execute("DELETE FROM trigger_rules WHERE account = ?1", [id])?;
             store.conn().execute("DELETE FROM trigger_seen WHERE account = ?1", [id])?;
             store.conn().execute("DELETE FROM keep_active WHERE account = ?1", [id])?;

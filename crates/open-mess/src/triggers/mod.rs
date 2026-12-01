@@ -1,7 +1,9 @@
 //! Triggers (spec 8.7): rules that wake an agent when someone writes to the user. The engine
 //! (engine.rs) matches the event bus against the rules (rules.rs), batches and rate-limits, and
 //! hands each batch to its rule's action ([`Actions`]): a notification into an open Claude Code
-//! session (channel.rs), or a program started for it (spawn.rs).
+//! session (channel.rs), or a program started for it (spawn.rs). Rules of finished call
+//! recordings are not fed by the bus: a sweep of the recordings store delivers them
+//! (recordings.rs).
 //!
 //! What an agent gets of a batch ([`payload`]) keeps metadata (account, conversation, kind, ids,
 //! times, counts) apart from other people's content (sender names, text), which sits only under
@@ -9,6 +11,7 @@
 
 pub mod channel;
 pub mod engine;
+pub mod recordings;
 pub mod rules;
 pub mod spawn;
 
@@ -160,6 +163,10 @@ pub struct RuleCounters {
     pub dropped_no_session: u64,
     /// The program could not be started (moved or deleted, say).
     pub failed_to_start: u64,
+    /// Recordings shorter than the rule's `min_minutes`, handled without a delivery.
+    pub skipped_short: u64,
+    /// Recordings the rule has yet to deliver, as the last sweep found them.
+    pub waiting: u64,
 }
 
 /// The engine's counters, shared with `status`.
@@ -196,6 +203,10 @@ impl Counters {
         let mut state = self.lock();
         let value = counter(state.rules.entry(rule.to_owned()).or_default());
         *value = value.saturating_add(1);
+    }
+
+    fn set_waiting(&self, rule: &str, waiting: u64) {
+        self.lock().rules.entry(rule.to_owned()).or_default().waiting = waiting;
     }
 
     fn lock(&self) -> MutexGuard<'_, CounterState> {

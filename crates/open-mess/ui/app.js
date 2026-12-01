@@ -838,7 +838,13 @@ function conditions() {
     ["mention", tr("wzmianka o mnie", "a mention of me")],
     ["conversation", tr("nowa wiadomość w wybranej rozmowie", "a new message in a chosen conversation")],
     ["from", tr("wiadomość od wybranych osób", "a message from chosen people")],
+    ["recording", tr("Zapis rozmowy gotowy", "Call recording ready")],
   ];
+}
+
+/** The local recordings as a rule's account, which only a recording rule has (spec 2026-11-27-recording-trigger, 5.1). */
+function localRecordings() {
+  return tr("Nagrania lokalne (dźwięk)", "Local recordings (audio)");
 }
 
 function drops() {
@@ -854,6 +860,9 @@ function conditionText(condition) {
   const [, label] = conditions().find(([type]) => type === condition.type) || [condition.type, condition.type];
   if (condition.type === "conversation") return label + ": " + condition.id;
   if (condition.type === "from") return label + ": " + condition.senders.join(", ");
+  if (condition.type === "recording") {
+    return label + tr(" (co najmniej ", " (at least ") + condition.min_minutes + " min" + (condition.failed ? tr(", także nieudane", ", failed ones too") : "") + ")";
+  }
   return label;
 }
 
@@ -931,14 +940,14 @@ function spawnFields(spawn) {
   return { node, read };
 }
 
-/** The form that adds a rule (`existing` null) or changes one. */
+/** The form that adds a rule (`existing` null) or changes one. Without accounts it has only the recording condition. */
 function ruleForm(accounts, existing, done) {
   const rule = existing || {
     // A new rule's id (1-64 characters); randomUUID needs a secure context, which the page is.
     id: crypto.randomUUID ? crypto.randomUUID() : "r" + Date.now() + Math.random().toString(16).slice(2),
-    account: accounts[0].id,
+    account: accounts.length ? accounts[0].id : "local",
     enabled: true,
-    condition: { type: "direct" },
+    condition: { type: accounts.length ? "direct" : "recording" },
     action: { type: "channel", fallback_spawn: null },
     quiet_hours: null,
     max_per_hour: 6,
@@ -947,17 +956,17 @@ function ruleForm(accounts, existing, done) {
   };
   const card = el("div", null, "card");
   card.append(el("h2", existing ? tr("Zmień regułę", "Change the rule") : tr("Nowa reguła", "New rule")));
-  const account = select(accounts.map((item) => [item.id, item.display_name + " (" + item.id + ")"]), rule.account);
-  const condition = select(conditions(), rule.condition.type);
+  const platform = accounts.map((item) => [item.id, item.display_name + " (" + item.id + ")"]);
+  // Its options follow the condition: see showCondition.
+  const account = el("select");
+  const condition = select(accounts.length ? conditions() : conditions().filter(([type]) => type === "recording"), rule.condition.type);
   const conditionValue = input("text", rule.condition.id || (rule.condition.senders || []).join(", "));
   const conditionRow = field("", conditionValue);
-  const showCondition = () => {
-    conditionRow.hidden = condition.value !== "conversation" && condition.value !== "from";
-    conditionRow.firstChild.textContent =
-      condition.value === "conversation" ? tr("Identyfikator rozmowy:", "Conversation id:") : tr("Identyfikatory osób (po przecinku):", "People's ids (comma-separated):");
-  };
-  condition.addEventListener("change", showCondition);
-  showCondition();
+  const minMinutes = input("number", rule.condition.min_minutes ?? 1);
+  const minRow = field(tr("Pomiń zapisy krótsze niż tyle minut:", "Skip recordings shorter than this many minutes:"), minMinutes);
+  const failed = input("checkbox");
+  failed.checked = !!rule.condition.failed;
+  const failedRow = field(tr("Także nieudane zapisy napisów:", "Failed captions recordings too:"), failed);
 
   const action = select([["channel", channelText()], ["spawn", tr("uruchom program", "start a program")]], rule.action.type);
   const spawn = spawnFields(rule.action.type === "spawn" ? rule.action : rule.action.fallback_spawn);
@@ -980,21 +989,46 @@ function ruleForm(accounts, existing, done) {
   quietRow.append(quiet, el("span", tr("Cisza nocna od", "Quiet hours from")), quietFrom, el("span", tr("do", "to")), quietTo);
   const perHour = input("number", rule.max_per_hour);
   const quietSeconds = input("number", rule.quiet_ms / 1000);
+  const quietSecondsRow = field(tr("Wyślij po tylu sekundach ciszy w rozmowie:", "Send after this many seconds of quiet in the conversation:"), quietSeconds);
   const delaySeconds = input("number", rule.max_delay_ms / 1000);
+  const delayRow = field(tr("...ale najpóźniej po tylu sekundach:", "...but at the latest after this many seconds:"), delaySeconds);
   const enabled = input("checkbox");
   enabled.checked = rule.enabled;
+
+  const showCondition = () => {
+    const recording = condition.value === "recording";
+    conditionRow.hidden = condition.value !== "conversation" && condition.value !== "from";
+    conditionRow.firstChild.textContent =
+      condition.value === "conversation" ? tr("Identyfikator rozmowy:", "Conversation id:") : tr("Identyfikatory osób (po przecinku):", "People's ids (comma-separated):");
+    // The local recordings are an account only for a recording rule (spec 2026-11-27-recording-trigger, 5.1).
+    const options = recording ? platform.concat([["local", localRecordings()]]) : platform;
+    const chosen = account.value || rule.account;
+    account.replaceChildren(...options.map(([key, label]) => Object.assign(el("option", label), { value: key })));
+    if (options.length) account.value = options.some(([key]) => key === chosen) ? chosen : options[0][0];
+    minRow.hidden = !recording;
+    // Audio recordings have no failed state to fire on.
+    failedRow.hidden = !recording || account.value === "local";
+    // A recording comes whole: no batch waits for a quiet conversation.
+    quietSecondsRow.hidden = recording;
+    delayRow.hidden = recording;
+  };
+  condition.addEventListener("change", showCondition);
+  account.addEventListener("change", showCondition);
+  showCondition();
 
   card.append(
     field(tr("Konto:", "Account:"), account),
     field(tr("Gdy przyjdzie:", "When there is:"), condition),
     conditionRow,
+    minRow,
+    failedRow,
     field(tr("Akcja:", "Action:"), action),
     fallbackNote,
     spawn.node,
     quietRow,
     field(tr("Najwyżej pobudek na godzinę:", "Wake-ups per hour, at most:"), perHour),
-    field(tr("Wyślij po tylu sekundach ciszy w rozmowie:", "Send after this many seconds of quiet in the conversation:"), quietSeconds),
-    field(tr("...ale najpóźniej po tylu sekundach:", "...but at the latest after this many seconds:"), delaySeconds),
+    quietSecondsRow,
+    delayRow,
     field(tr("Włączona:", "On:"), enabled),
   );
   const row = el("div", null, "row");
@@ -1007,7 +1041,9 @@ function ruleForm(accounts, existing, done) {
           ? { type: "conversation", id: conditionValue.value.trim() }
           : condition.value === "from"
             ? { type: "from", senders: values }
-            : { type: condition.value };
+            : condition.value === "recording"
+              ? { type: "recording", min_minutes: Math.round(Number(minMinutes.value)), failed: !failedRow.hidden && failed.checked }
+              : { type: condition.value };
       const program = spawn.read();
       const actionDto = action.value === "spawn" ? Object.assign({ type: "spawn" }, program || { program: "", args: [], working_dir: null }) : { type: "channel", fallback_spawn: program };
       const warning = await call("put_rule", {
@@ -1039,17 +1075,18 @@ async function renderTriggers() {
   root.append(
     el(
       "p",
-      tr("Reguła budzi agenta, gdy ktoś napisze do Ciebie: wpisem do otwartej sesji Claude Code albo uruchomieniem programu. Twoje własne wiadomości nigdy jej nie uruchamiają, a rozmowy, których agent nie może czytać, są pomijane. Treść od innych osób agent dostaje jako dane niezaufane.", "A rule wakes an agent when someone writes to you: with a message to an open Claude Code session or by starting a program. Your own messages never set it off, and conversations the agent may not read are skipped. The agent gets what other people wrote as untrusted data."),
+      tr("Reguła budzi agenta, gdy ktoś napisze do Ciebie albo gdy zapis rozmowy jest gotowy: wpisem do otwartej sesji Claude Code albo uruchomieniem programu. Twoje własne wiadomości nigdy jej nie uruchamiają, a rozmowy, których agent nie może czytać, są pomijane. Treść od innych osób agent dostaje jako dane niezaufane.", "A rule wakes an agent when someone writes to you or a call's recording is ready: with a message to an open Claude Code session or by starting a program. Your own messages never set it off, and conversations the agent may not read are skipped. The agent gets what other people wrote as untrusted data."),
       "muted",
     ),
   );
   const editor = el("div");
   const close = async () => renderTriggers();
+  // The window runs on Windows, which keeps the local recordings: a rule can wait for them without
+  // any account (spec 2026-11-27-recording-trigger, 5.1).
   if (accounts.length === 0) {
-    root.append(el("p", tr("Reguły należą do kont: najpierw dodaj konto.", "Rules belong to accounts: add an account first."), "muted"));
-  } else {
-    root.append(button(tr("Dodaj regułę", "Add rule"), () => editor.replaceChildren(ruleForm(accounts, null, close)), "primary"));
+    root.append(el("p", tr("Reguły wiadomości należą do kont; bez konta reguła może czekać tylko na nagrania lokalne.", "Message rules belong to accounts; without one a rule can wait only for the local recordings."), "muted"));
   }
+  root.append(button(tr("Dodaj regułę", "Add rule"), () => editor.replaceChildren(ruleForm(accounts, null, close)), "primary"));
   root.append(editor);
   if (rules.length === 0) root.append(el("p", tr("Nie ma jeszcze żadnej reguły.", "No rules yet."), "muted"));
   for (const rule of rules) {
@@ -1057,10 +1094,8 @@ async function renderTriggers() {
     const head = el("div", null, "row");
     const title = el("div", null, "grow");
     const owner = accounts.find((account) => account.id === rule.account);
-    title.append(
-      el("strong", conditionText(rule.condition)),
-      el("div", (owner ? owner.display_name + " - " : "") + rule.account + (rule.enabled ? "" : tr(" (wyłączona)", " (off)")), "muted"),
-    );
+    const who = rule.account === "local" ? localRecordings() : (owner ? owner.display_name + " - " : "") + rule.account;
+    title.append(el("strong", conditionText(rule.condition)), el("div", who + (rule.enabled ? "" : tr(" (wyłączona)", " (off)")), "muted"));
     head.append(
       title,
       button(tr("Zmień", "Change"), () => editor.replaceChildren(ruleForm(accounts, rule, close))),
@@ -1073,24 +1108,27 @@ async function renderTriggers() {
     card.append(head);
     const quiet = rule.quiet_hours ? rule.quiet_hours[0].slice(0, 5) + "-" + rule.quiet_hours[1].slice(0, 5) : tr("brak", "none");
     const counters = rule.counters;
+    const recording = rule.condition.type === "recording";
     const dropped = drops()
       .filter(([key]) => counters[key] > 0)
       .map(([key, label]) => label + ": " + counters[key]);
-    const limits =
-      rule.max_per_hour +
-      tr(" na godzinę; po ", " per hour; after ") +
-      rule.quiet_ms / 1000 +
-      tr(" s ciszy, najpóźniej po ", " s of quiet, at the latest after ") +
-      rule.max_delay_ms / 1000 +
-      " s";
+    let limits = rule.max_per_hour + tr(" na godzinę", " per hour");
+    if (!recording) limits += tr("; po ", "; after ") + rule.quiet_ms / 1000 + tr(" s ciszy, najpóźniej po ", " s of quiet, at the latest after ") + rule.max_delay_ms / 1000 + " s";
+    let since = tr("dostarczone: ", "delivered: ") + counters.delivered;
+    // A recording rule drops nothing: what it cannot deliver now waits (spec 2026-11-27-recording-trigger, 5.3).
+    if (recording) since += tr("; czekają: ", "; waiting: ") + counters.waiting + tr("; pominięte jako za krótkie: ", "; skipped as too short: ") + counters.skipped_short;
+    else if (dropped.length) since += tr("; pominięte - ", "; dropped - ") + dropped.join(", ");
     card.append(
       details([
         [tr("Akcja", "Action"), actionText(rule.action)],
         [tr("Cisza nocna", "Quiet hours"), quiet],
         [tr("Limity", "Limits"), limits],
-        [tr("Od startu demona", "Since the daemon started"), tr("dostarczone: ", "delivered: ") + counters.delivered + (dropped.length ? tr("; pominięte - ", "; dropped - ") + dropped.join(", ") : "")],
+        [tr("Od startu demona", "Since the daemon started"), since],
       ]),
     );
+    if (!rule.supported) {
+      card.append(el("p", tr("Ta reguła tu nie działa: zapisy rozmów są tylko na Windows.", "This rule does not work here: call recordings are kept on Windows only."), "error"));
+    }
     if (counters.failed_to_start > 0) {
       const times = plural(counters.failed_to_start, { one: "raz", few: "razy", many: "razy" }, { one: "time", other: "times" });
       card.append(

@@ -22,6 +22,7 @@ use chrono::DateTime;
 use open_mess_host::limits::CALL_TIMEOUT;
 use open_mess_host::{HostError, ModuleError, ModuleHandle};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 use super::archive::{self, Call, CallState, Cue, GapReason, Gaps};
 use super::{MAX_TRANSCRIPTS_TOTAL, MIN_FREE_DISK, Meta, Reason, Recordings, Source, State, millis};
@@ -356,6 +357,9 @@ pub struct Setup {
     pub free_disk: Box<dyn Fn() -> u64 + Send + Sync>,
     /// The threads of the sessions, which agents' reads of them are checked against (4.2).
     pub threads: Arc<extra::Threads>,
+    /// Woken when a recording ends or a call is given up with a failed one: the trigger sweep's
+    /// (spec 2026-11-27-recording-trigger, 5.3).
+    pub nudge: Arc<Notify>,
 }
 
 pub struct Archiver {
@@ -754,7 +758,10 @@ impl Archiver {
         let meta =
             Meta { state: State::Failed, start_ms: self.start_of(live, now), end_ms: Some(now), reason: Some(reason), ..self.meta_of(key, live) };
         // ponytail: a failed recording that cannot be written leaves the call given up unseen.
-        let _ = self.recordings.create_with(&meta);
+        if self.recordings.create_with(&meta).is_ok() {
+            // A rule may fire for a failed one too (spec 2026-11-27-recording-trigger, 5.1).
+            self.setup.nudge.notify_one();
+        }
     }
 
     /// A captions recording's meta for the call.
@@ -1017,6 +1024,8 @@ impl Archiver {
             inner.changed = true;
         }
         tracing::info!(target: "open_mess::captions", reason = ?reason, cues = rec.meta.cues.unwrap_or(0), "a recording ended");
+        // Ready for the rules that wait for it, without their five-minute scan.
+        self.setup.nudge.notify_one();
     }
 
     /// Ends open_mess's presence in the call: a last read, the leave, the rest of the buffer read

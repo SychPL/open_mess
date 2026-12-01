@@ -16,12 +16,13 @@ use open_mess::approval;
 use open_mess::events::{Bus, Event};
 use open_mess::i18n::Lang;
 use open_mess::pending::{Kind, Pending, Preview, State};
+use open_mess::permissions::LOCAL;
 use open_mess::recording::model::{Download, Models};
 use open_mess::tools::ToolError;
 use open_mess::triggers::Counters;
 use open_mess::triggers::channel::Sessions;
 use open_mess::triggers::engine::{self, Batch, Delivery, DeliveryResult};
-use open_mess::triggers::rules::{Action, Condition, Rule, Spawn};
+use open_mess::triggers::rules::{self, Action, Condition, Rule, Spawn};
 use open_mess::triggers::spawn::{RUN_TIMEOUT, Runs};
 use open_mess::ui::UiState;
 use open_mess::ui::commands::{self, LanguageDto, ModuleDto, RuleDto};
@@ -518,6 +519,43 @@ async fn put_rule_returns_autonomous_warning() {
     assert!(commands::put_rule(&state, other).is_err());
 }
 
+fn recording(failed: bool) -> Condition {
+    Condition::Recording { min_minutes: 1, failed, since_ms: 0 }
+}
+
+#[tokio::test]
+async fn a_recording_rule_takes_the_local_recordings_without_an_account() {
+    let d = daemon(&[]).await;
+    let state = state(&d);
+    let local = |condition| RuleDto { id: "r".into(), account: LOCAL.into(), enabled: true, rule: Rule::new("r", LOCAL, condition, channel()) };
+    // The local recordings are an account only for this condition.
+    assert_eq!(commands::put_rule(&state, local(Condition::Direct)), Err("nie ma konta local".to_string()));
+    let saved = commands::put_rule(&state, local(recording(false)));
+    if open_mess::recording::SUPPORTED {
+        assert_eq!(saved, Ok(None));
+        let listed = commands::rules(&state).unwrap();
+        assert_eq!((listed[0].rule.account.as_str(), listed[0].rule.rule.condition.name(), listed[0].supported), (LOCAL, "recording", true));
+        // Audio recordings have no failed state to fire on.
+        assert!(commands::put_rule(&state, local(recording(true))).is_err());
+    } else {
+        // Where no recordings are kept: the plain sentence the recording tools answer with.
+        assert_eq!(saved, Err("not supported yet: local recording works on Windows only".to_string()));
+        assert!(commands::rules(&state).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_recording_rule_that_cannot_fire_here_is_shown_so() {
+    let (d, state) = with_account().await;
+    commands::put_rule(&state, rule("m", Condition::Direct, channel())).unwrap();
+    // Saved where recordings are kept, then the data folder moved: as the database has it.
+    rules::put_with(&store(d.dir.path()), &Rule::new("r", "test-echo:a", recording(false), channel()), true).unwrap();
+    let listed: Vec<(String, bool)> = commands::rules(&state).unwrap().into_iter().map(|view| (view.rule.id, view.supported)).collect();
+    assert_eq!(listed, [("m".to_string(), true), ("r".to_string(), open_mess::recording::SUPPORTED)]);
+    let unsupported: &[&str] = if open_mess::recording::SUPPORTED { &[] } else { &["r"] };
+    assert_eq!(d.registry.status().unwrap()["triggers"]["unsupported_rules"], json!(unsupported));
+}
+
 #[tokio::test]
 async fn relative_program_is_rejected_from_the_window() {
     let (_d, state) = with_account().await;
@@ -668,7 +706,7 @@ fn recorder(local: &std::path::Path) -> Arc<open_mess::recording::recorder::Reco
     use open_mess::recording::stt::SttError;
 
     let engine = Arc::new(|_: &std::path::Path, _: Option<&str>, _: &AtomicBool, _: &AtomicU8| Err(SttError::Cancelled));
-    let queue = Arc::new(Queue::start(local, engine, Arc::new(|| Err("held")), Arc::new(|| None)).unwrap());
+    let queue = Arc::new(Queue::start(local, engine, Arc::new(|| Err("held")), Arc::new(|| None), Arc::default()).unwrap());
     let hooks = Hooks {
         settings: Box::new(|| Settings { auto: true, microphone: false }),
         free_disk: Box::new(|| u64::MAX),
@@ -763,6 +801,7 @@ async fn the_recording_section_keeps_and_shows_calls_captions() {
         notices: Arc::new(Silent),
         free_disk: Box::new(|| u64::MAX),
         threads: Arc::clone(d.registry.threads()),
+        nudge: Arc::default(),
     };
     let archiver = Archiver::new(Recordings::new(&local), setup);
     state.captions = Some(Arc::clone(&archiver));

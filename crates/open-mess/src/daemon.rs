@@ -297,6 +297,9 @@ fn start(
     let bus = Bus::default();
     let pending = Arc::new(Pending::new(Arc::clone(&accounts)));
     let mut registry = Registry::with_pending(started, Arc::clone(&accounts), Arc::clone(&pending));
+    // Wakes the sweep of finished recordings: the transcription queue, the captions archive and
+    // the end of a rule's program (spec 2026-11-27-recording-trigger, 5.3).
+    let nudge = Arc::new(Notify::new());
     // In %LOCALAPPDATA%, which only Windows has (spec 2026-10-28-local-transcription, 4.4); elsewhere
     // the recording tools say they are not supported.
     if let Some((paths, _)) = &update {
@@ -307,7 +310,7 @@ fn start(
         let language = Arc::new(move || store.store().get_config("recording.language").ok().flatten().filter(|code| code != "auto"));
         // Recordings wait without the queue's thread; the reason is the system's.
         let (engine, ready) = queue::whisper(local.clone());
-        let queue = queue::Queue::start(&local, engine, ready, language)
+        let queue = queue::Queue::start(&local, engine, ready, language, Arc::clone(&nudge))
             .inspect_err(|err| tracing::warn!(target: "open_mess::daemon", "the transcription queue did not start: {err}"))
             .ok()
             .map(Arc::new);
@@ -333,6 +336,7 @@ fn start(
                 notices: toasts.clone(),
                 free_disk: Box::new(move || crate::recording::recorder::free_disk(&free)),
                 threads: Arc::clone(registry.threads()),
+                nudge: Arc::clone(&nudge),
             },
         );
         attach_archiver(toasts, &archiver);
@@ -359,8 +363,14 @@ fn start(
         // Files of runs a daemon that stopped left behind are deleted here (spec 8.7, R6).
         let counters = registry.trigger_counters().clone();
         let runs = Runs::new(dir.join("runs"), spawn::RUN_TIMEOUT, counters.clone());
-        let actions = Actions { accounts: Arc::clone(&accounts), sessions: registry.channel_sessions().clone(), runs: Arc::clone(&runs) };
-        triggers::engine::spawn(&bus, Arc::clone(&accounts), Arc::new(actions), counters, Arc::clone(&activity), || chrono::Local::now().time());
+        let actions = Arc::new(Actions { accounts: Arc::clone(&accounts), sessions: registry.channel_sessions().clone(), runs: Arc::clone(&runs) });
+        triggers::engine::spawn(&bus, Arc::clone(&accounts), Arc::clone(&actions), counters.clone(), Arc::clone(&activity), || {
+            chrono::Local::now().time()
+        });
+        // The rules of finished recordings, where the recordings are (spec 2026-11-27-recording-trigger, 5.3).
+        if let Some((paths, _)) = &update {
+            triggers::recordings::start(&actions, crate::recording::Recordings::new(&paths.local), counters, Arc::clone(&activity), nudge);
+        }
         runs
     };
     runtime.spawn(bus.forward(host_events, Arc::clone(&accounts), Arc::clone(&activity)));

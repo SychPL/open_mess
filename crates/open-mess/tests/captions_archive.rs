@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::future::Future as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -17,6 +18,7 @@ use open_mess::recording::captions::{self, Archiver, Notices, Setup};
 use open_mess::recording::{Meta, Reason, Recordings, Source, State};
 use open_mess::tools::{GateMode, ToolError};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 const THREAD: &str = "19:meeting_abc@thread.v2";
 const MINUTE: u64 = 60_000;
@@ -36,6 +38,8 @@ struct Archive {
     archiver: Arc<Archiver>,
     told: Arc<Told>,
     free: Arc<AtomicUsize>,
+    /// What wakes the trigger sweep.
+    nudge: Arc<Notify>,
     base: u64,
 }
 
@@ -45,14 +49,20 @@ impl Archive {
         d.accounts.add("test-echo", info("a")).unwrap();
         d.registry.ui_ready().store(true, Ordering::SeqCst);
         let base = captions::now_ms();
-        let (archiver, told, free) = archiver(&d);
+        let (archiver, told, free, nudge) = archiver(&d);
         archiver.set(true, "pl-pl", base).await.unwrap();
-        Archive { d, archiver, told, free, base }
+        Archive { d, archiver, told, free, nudge, base }
     }
 
     /// The archiver of the same folder after a restart of the daemon.
     fn restart(&mut self) {
-        (self.archiver, self.told, self.free) = archiver(&self.d);
+        (self.archiver, self.told, self.free, self.nudge) = archiver(&self.d);
+    }
+
+    /// Whether the archiver woke the trigger sweep since this was last asked.
+    fn nudged(&self) -> bool {
+        let mut notified = std::pin::pin!(self.nudge.notified());
+        notified.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_ready()
     }
 
     fn recordings(&self) -> Recordings {
@@ -123,10 +133,11 @@ impl Archive {
     }
 }
 
-fn archiver(d: &Daemon) -> (Arc<Archiver>, Arc<Told>, Arc<AtomicUsize>) {
+fn archiver(d: &Daemon) -> (Arc<Archiver>, Arc<Told>, Arc<AtomicUsize>, Arc<Notify>) {
     let told = Arc::new(Told::default());
     let free = Arc::new(AtomicUsize::new(usize::MAX));
     let disk = Arc::clone(&free);
+    let nudge = Arc::new(Notify::new());
     let setup = Setup {
         accounts: Arc::clone(&d.accounts),
         gate: d.registry.gate().clone(),
@@ -135,8 +146,9 @@ fn archiver(d: &Daemon) -> (Arc<Archiver>, Arc<Told>, Arc<AtomicUsize>) {
         notices: Arc::clone(&told) as Arc<dyn Notices>,
         free_disk: Box::new(move || disk.load(Ordering::SeqCst) as u64),
         threads: Arc::clone(d.registry.threads()),
+        nudge: Arc::clone(&nudge),
     };
-    (Archiver::new(Recordings::new(&d.dir.path().join("local")), setup), told, free)
+    (Archiver::new(Recordings::new(&d.dir.path().join("local")), setup), told, free, nudge)
 }
 
 fn rfc3339(ms: u64) -> String {
@@ -240,6 +252,27 @@ async fn turning_the_switch_off_and_on_keeps_the_call_in_a_new_recording() {
     a.say(THREAD, &[(31_000, "Ann", "after")]).await;
     a.at(35_000).await;
     assert_eq!(a.cues(second), ["after"]);
+}
+
+#[tokio::test]
+async fn a_recording_that_ends_and_a_call_given_up_wake_the_trigger_sweep() {
+    let a = Archive::new().await;
+    a.calls(&[("c1", THREAD)]).await;
+    a.at(0).await;
+    a.at(5000).await;
+    // Kept now: nothing a rule could deliver yet.
+    assert!(!a.nudged());
+    a.echo("captions-say", json!({"conversation": THREAD, "state": "ended", "reason": "user_left"})).await;
+    a.at(10_000).await;
+    assert!(a.nudged());
+    a.at(15_000).await;
+    assert!(!a.nudged());
+    // A join refused for good leaves a failed recording, which a rule may want too.
+    a.echo("set-join", json!({"error": "e2ee: the meeting is end-to-end encrypted"})).await;
+    a.calls(&[("c2", "19:meeting_other@thread.v2")]).await;
+    a.at(20_000).await;
+    assert!(a.nudged());
+    assert_eq!(a.kept().iter().map(|(_, meta)| meta.state).collect::<Vec<_>>(), [State::Failed, State::Done]);
 }
 
 #[tokio::test]
