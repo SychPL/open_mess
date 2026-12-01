@@ -1266,14 +1266,20 @@ async function renderRecording(poll = false) {
   clearTimeout(recordingTimer);
   const [model, recording] = await Promise.all([call("model_status"), call("recordings")]);
   const page = content("recording");
-  // A progress refresh keeps the settings cards the user changed and has not saved yet; every
-  // other draw (opening the section, a save) builds them again from the daemon's state.
-  const kept = poll && recordingDirty ? recordingCards : null;
-  page.replaceChildren();
-  renderCaptionsKept(page, recording);
+  // A progress refresh keeps the settings cards the user changed and has not saved yet, or is in;
+  // every other draw (opening the section, a save) builds them again from the daemon's state.
+  const editing = recordingDirty || recordingCards.some((card) => card.contains(document.activeElement));
+  const kept = poll && editing ? recordingCards : null;
+  // Kept cards never leave the page: taking one out would take the focus from a field being typed in.
   if (kept) {
-    page.append(...kept);
+    for (const node of [...page.childNodes]) if (!kept.includes(node)) node.remove();
   } else {
+    page.replaceChildren();
+  }
+  const head = document.createDocumentFragment();
+  renderCaptionsKept(head, recording);
+  page.prepend(head);
+  if (!kept) {
     recordingDirty = false;
     recordingCards = [];
     for (const settings of [renderRecordingSettings, renderCaptionsSettings]) {
@@ -1330,7 +1336,7 @@ async function renderRecording(poll = false) {
 let recordingTimer = null;
 /** Whether a setting of the section was changed and not saved: drawing it again would undo the change. */
 let recordingDirty = false;
-/** The settings cards on the page, which a progress refresh keeps while `recordingDirty`. */
+/** The settings cards on the page, which a progress refresh keeps while they are being edited. */
 let recordingCards = [];
 
 function pollRecording() {
