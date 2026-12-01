@@ -38,6 +38,7 @@ use crate::recording::{Meta, Recordings, Source};
 use crate::triggers::Counters;
 use crate::triggers::channel::Sessions;
 use crate::triggers::engine::now_ms;
+use crate::triggers::rules;
 use crate::update::service::UpdateService;
 
 /// A tool as both front ends describe it.
@@ -474,12 +475,15 @@ impl Registry {
                 })
             })
             .collect();
+        // Best effort: a rule that cannot be read leaves `status` answering.
+        let saved = self.accounts.as_ref().and_then(|accounts| rules::list(&accounts.store()).ok()).unwrap_or_default();
+        let unsupported: Vec<&str> = saved.iter().filter(|rule| !rules::works_here(rule)).map(|rule| rule.id.as_str()).collect();
         Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "uptime_seconds": self.started.elapsed().as_secs(),
             "modules": modules,
             "accounts": accounts,
-            "triggers": {"channel_sessions": self.sessions.len(), "counters": self.triggers.to_json()},
+            "triggers": {"channel_sessions": self.sessions.len(), "counters": self.triggers.to_json(), "unsupported_rules": unsupported},
             "ui_ready": self.ui_ready.load(Ordering::SeqCst),
             "accounts_restored": self.accounts_restored.load(Ordering::SeqCst),
             "update": self.update.as_ref().map(UpdateService::status),

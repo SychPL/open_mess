@@ -545,7 +545,7 @@ mod tests {
             }
             Err(super::super::stt::SttError::Cancelled)
         });
-        let queue = Arc::new(Queue::start(dir.path(), engine, Arc::new(|| Err("held in tests")), Arc::new(|| None)).unwrap());
+        let queue = Arc::new(Queue::start(dir.path(), engine, Arc::new(|| Err("held in tests")), Arc::new(|| None), Arc::default()).unwrap());
         let (told, auto, model, panics) =
             (Arc::new(Told::default()), Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
         let no_device = Arc::new(AtomicBool::new(false));

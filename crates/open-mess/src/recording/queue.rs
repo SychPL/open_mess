@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use tokio::sync::Notify;
+
 use super::stt::{self, SttError};
 use super::{Meta, Reason, Recordings, State, Transcript, millis, model};
 
@@ -77,10 +79,11 @@ pub struct Queue {
 }
 
 impl Queue {
-    /// Starts the queue's thread over the recordings in `local`.
-    pub fn start(local: &Path, engine: Arc<Engine>, ready: Arc<Ready>, language: Arc<Language>) -> std::io::Result<Queue> {
+    /// Starts the queue's thread over the recordings in `local`; `nudge` is woken whenever a
+    /// transcription ends done or failed.
+    pub fn start(local: &Path, engine: Arc<Engine>, ready: Arc<Ready>, language: Arc<Language>, nudge: Arc<Notify>) -> std::io::Result<Queue> {
         let shared = Arc::new(Shared { inner: Mutex::default(), changed: Condvar::new() });
-        let worker = Worker { shared: Arc::clone(&shared), recordings: Recordings::new(local), engine, ready, language };
+        let worker = Worker { shared: Arc::clone(&shared), recordings: Recordings::new(local), engine, ready, language, nudge };
         std::thread::Builder::new().name("transcription queue".into()).spawn(move || worker.run())?;
         Ok(Queue { shared })
     }
@@ -136,6 +139,8 @@ struct Worker {
     engine: Arc<Engine>,
     ready: Arc<Ready>,
     language: Arc<Language>,
+    /// The trigger sweep's (spec 2026-11-27-recording-trigger, 5.3).
+    nudge: Arc<Notify>,
 }
 
 impl Worker {
@@ -209,7 +214,7 @@ impl Worker {
     /// Writes what a transcription came to; true when the recording is done or failed.
     fn finish(&self, id: &str, meta: Meta, result: Result<Transcript, SttError>) -> bool {
         // ponytail: a write that fails leaves `transcribing`, which the next pass puts back to waiting.
-        match result {
+        let finished = match result {
             Ok(transcript) => self.recordings.finish_transcript(id, &transcript).is_ok(),
             // Stopped by a call or a deletion, or the model is damaged (4.7): the recording is not
             // at fault and waits again, if it is still there.
@@ -219,7 +224,12 @@ impl Worker {
             }
             // Its own tracks, among others a bad WAV file (4.4): this recording fails, the queue goes on.
             Err(_) => self.recordings.set_meta(id, &Meta { state: State::Failed, reason: Some(Reason::Failed), ..meta }).is_ok(),
+        };
+        // Ready for the rules that wait for it, without their five-minute scan.
+        if finished {
+            self.nudge.notify_one();
         }
+        finished
     }
 }
 
@@ -267,6 +277,8 @@ pub fn whisper(local: PathBuf) -> (Arc<Engine>, Arc<Ready>) {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future as _;
+
     use super::*;
     use crate::recording::{Cue, Speaker};
 
@@ -296,7 +308,8 @@ mod tests {
     }
 
     fn start(local: &Path, engine: impl Fn(&Path, &AtomicBool) -> Result<Transcript, SttError> + Send + Sync + 'static) -> Queue {
-        Queue::start(local, Arc::new(move |folder, _, cancel, _| engine(folder, cancel)), Arc::new(|| Ok(())), Arc::new(|| None)).unwrap()
+        Queue::start(local, Arc::new(move |folder, _, cancel, _| engine(folder, cancel)), Arc::new(|| Ok(())), Arc::new(|| None), Arc::default())
+            .unwrap()
     }
 
     /// Runs until it is cancelled.
@@ -343,6 +356,45 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), 2);
     }
 
+    /// Whether `nudge` was woken since it was last looked at.
+    fn nudged(nudge: &Notify) -> bool {
+        let mut notified = std::pin::pin!(nudge.notified());
+        notified.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_ready()
+    }
+
+    #[test]
+    fn only_a_transcription_that_ends_wakes_the_trigger_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let recordings = Recordings::new(dir.path());
+        let id = waiting(&recordings, 1_000);
+        let calls = Arc::new(Mutex::new(0));
+        let counted = Arc::clone(&calls);
+        let nudge = Arc::new(Notify::new());
+        let engine = Arc::new(move |_: &Path, _: Option<&str>, cancel: &AtomicBool, _: &AtomicU8| {
+            *counted.lock().unwrap() += 1;
+            if *counted.lock().unwrap() == 1 { until_cancelled(cancel) } else { Ok(transcript()) }
+        });
+        let queue = Queue::start(dir.path(), engine, Arc::new(|| Ok(())), Arc::new(|| None), Arc::clone(&nudge)).unwrap();
+        eventually(|| queue.progress(&id).is_some());
+        queue.recording(Some("0123456789abcdef0123456789abcdef"));
+        eventually(|| state(&recordings, &id) == State::Waiting && queue.view() == QueueView { running: None, reason: Some("recording") });
+        // Waiting again: nothing a rule could deliver.
+        assert!(!nudged(&nudge));
+        queue.recording(None);
+        eventually(|| nudged(&nudge));
+        assert_eq!(state(&recordings, &id), State::Done);
+
+        // A recording that fails is ready for a rule too.
+        let dir = tempfile::tempdir().unwrap();
+        let recordings = Recordings::new(dir.path());
+        let bad = waiting(&recordings, 1_000);
+        let engine =
+            Arc::new(|_: &Path, _: Option<&str>, _: &AtomicBool, _: &AtomicU8| Err(std::io::Error::from(std::io::ErrorKind::InvalidData).into()));
+        let _queue = Queue::start(dir.path(), engine, Arc::new(|| Ok(())), Arc::new(|| None), Arc::clone(&nudge)).unwrap();
+        eventually(|| nudged(&nudge));
+        assert_eq!(state(&recordings, &bad), State::Failed);
+    }
+
     #[test]
     fn a_panic_fails_its_recording_and_the_queue_goes_on() {
         let dir = tempfile::tempdir().unwrap();
@@ -369,7 +421,7 @@ mod tests {
         let model = Arc::clone(&present);
         let ready = Arc::new(move || if model.load(Ordering::SeqCst) { Ok(()) } else { Err("no model") });
         let engine = Arc::new(|_: &Path, _: Option<&str>, _: &AtomicBool, _: &AtomicU8| Ok(transcript()));
-        let queue = Queue::start(dir.path(), engine, ready, Arc::new(|| None)).unwrap();
+        let queue = Queue::start(dir.path(), engine, ready, Arc::new(|| None), Arc::default()).unwrap();
         eventually(|| queue.view().reason == Some("no model"));
         assert_eq!(state(&recordings, &id), State::Waiting);
         present.store(true, Ordering::SeqCst);
@@ -394,7 +446,7 @@ mod tests {
         });
         let gate = (Arc::clone(&damaged), Arc::clone(&fixed));
         let ready = Arc::new(move || if gate.0.load(Ordering::SeqCst) && !gate.1.load(Ordering::SeqCst) { Err("model damaged") } else { Ok(()) });
-        let queue = Queue::start(dir.path(), engine, ready, Arc::new(|| None)).unwrap();
+        let queue = Queue::start(dir.path(), engine, ready, Arc::new(|| None), Arc::default()).unwrap();
         eventually(|| queue.view().reason == Some("model damaged"));
         assert_eq!(state(&recordings, &id), State::Waiting);
         fixed.store(true, Ordering::SeqCst);

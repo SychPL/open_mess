@@ -239,3 +239,99 @@ async fn program_that_fails_to_start_is_counted() {
     assert_eq!(runs.running(), 0);
     assert_eq!(std::fs::read_dir(dir.path().join("runs")).unwrap().count(), 0);
 }
+
+/// A rule whose program runs for 1.5 s, then writes its record to `<rule>.json`.
+fn slow_for(dir: &TempDir, rule: &str) -> Spawn {
+    recorder(&dir.path().join(format!("{rule}.json")), &["--sleep", "1500"])
+}
+
+#[tokio::test]
+async fn start_now_is_busy_while_the_rules_program_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = runs(&dir, spawn::RUN_TIMEOUT);
+    assert_eq!(spawn::start_now(&runs, "r1", &slow_for(&dir, "r1"), b"{}".to_vec()).await, spawn::Start::Started);
+    assert_eq!(spawn::start_now(&runs, "r1", &slow_for(&dir, "r1"), b"{}".to_vec()).await, spawn::Start::Busy);
+    // Never queued: the caller keeps the event and asks again later.
+    assert_eq!((runs.running(), runs.queued()), (1, 0));
+}
+
+#[tokio::test]
+async fn start_now_is_busy_while_two_programs_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = runs(&dir, spawn::RUN_TIMEOUT);
+    for rule in ["r1", "r2"] {
+        assert_eq!(spawn::start_now(&runs, rule, &slow_for(&dir, rule), b"{}".to_vec()).await, spawn::Start::Started);
+    }
+    assert_eq!(spawn::start_now(&runs, "r3", &slow_for(&dir, "r3"), b"{}".to_vec()).await, spawn::Start::Busy);
+    assert_eq!((runs.running(), runs.queued()), (2, 0));
+}
+
+#[tokio::test]
+async fn start_now_reports_a_program_that_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let counters = Counters::default();
+    let runs = Runs::new(dir.path().join("runs"), spawn::RUN_TIMEOUT, counters.clone());
+    let gone = Spawn { program: dir.path().join("moved-away.exe"), args: Vec::new(), working_dir: None };
+    assert_eq!(spawn::start_now(&runs, "r1", &gone, b"{}".to_vec()).await, spawn::Start::Failed);
+    // The caller counts a failed start, not start_now.
+    assert_eq!(counters.rule("r1").failed_to_start, 0);
+    assert_eq!(runs.running(), 0);
+    assert_eq!(std::fs::read_dir(dir.path().join("runs")).unwrap().count(), 0);
+    // The slot was released.
+    let out = dir.path().join("out.json");
+    assert_eq!(spawn::start_now(&runs, "r1", &recorder(&out, &[]), b"{}".to_vec()).await, spawn::Start::Started);
+    wait_for("the run", || out.exists()).await;
+}
+
+#[tokio::test]
+async fn start_now_gives_the_program_its_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = runs(&dir, spawn::RUN_TIMEOUT);
+    let out = dir.path().join("out.json");
+    assert_eq!(spawn::start_now(&runs, "r1", &recorder(&out, &[]), br#"{"k":"v"}"#.to_vec()).await, spawn::Start::Started);
+    wait_for("the run", || out.exists()).await;
+    let record = read(&out);
+    assert_eq!(record["stdin"], r#"{"k":"v"}"#);
+    assert_eq!(record["event"], r#"{"k":"v"}"#);
+    wait_for("the run to end", || runs.running() == 0).await;
+    assert_eq!(std::fs::read_dir(dir.path().join("runs")).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn the_end_of_a_run_nudges() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = runs(&dir, spawn::RUN_TIMEOUT);
+    let nudge = Arc::new(tokio::sync::Notify::new());
+    runs.on_finished(Arc::clone(&nudge));
+    let out = dir.path().join("out.json");
+    assert_eq!(spawn::start_now(&runs, "r1", &recorder(&out, &[]), b"{}".to_vec()).await, spawn::Start::Started);
+    tokio::time::timeout(Duration::from_secs(20), nudge.notified()).await.unwrap();
+    assert_eq!(runs.running(), 0);
+}
+
+#[tokio::test]
+async fn a_program_that_exits_at_once_frees_its_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = runs(&dir, spawn::RUN_TIMEOUT);
+    let nudge = Arc::new(tokio::sync::Notify::new());
+    runs.on_finished(Arc::clone(&nudge));
+    for n in 0..10 {
+        let out = dir.path().join(format!("out{n}.json"));
+        assert_eq!(spawn::start_now(&runs, "r1", &recorder(&out, &[]), b"{}".to_vec()).await, spawn::Start::Started, "start {n}");
+        tokio::time::timeout(Duration::from_secs(20), nudge.notified()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_batch_waiting_for_a_slot_starts_after_a_start_now_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = runs(&dir, spawn::RUN_TIMEOUT);
+    let one = batch(vec![message("m1", None)]);
+    assert_eq!(spawn::start_now(&runs, "r1", &slow_for(&dir, "r1"), b"{}".to_vec()).await, spawn::Start::Started);
+    spawn::deliver(&runs, "r2", &slow_for(&dir, "r2"), &one, always());
+    spawn::deliver(&runs, "r3", &slow_for(&dir, "r3"), &one, always());
+    assert_eq!((runs.running(), runs.queued()), (2, 1));
+    // r1 ends first; its slot goes to r3.
+    wait_for("r3 to run", || dir.path().join("r3.json").exists()).await;
+    wait_for("everything to end", || runs.running() == 0 && runs.queued() == 0).await;
+}

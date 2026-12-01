@@ -41,6 +41,10 @@ const MIGRATIONS: &[&str] = &[
     // The user's one-time install consent (update/consent.rs): one row, replaced by each click.
     "CREATE TABLE update_consent (version TEXT NOT NULL, manifest_sha256 TEXT NOT NULL, clicked_ms INTEGER NOT NULL,
          launched_ms INTEGER, used_ms INTEGER);",
+    // Call recordings each rule has handled (triggers/recordings.rs), per state of the recording.
+    "CREATE TABLE trigger_recordings (rule TEXT NOT NULL, recording TEXT NOT NULL, state TEXT NOT NULL, at_ms INTEGER NOT NULL,
+         PRIMARY KEY (rule, recording, state));
+     CREATE INDEX trigger_recordings_at ON trigger_recordings (at_ms);",
 ];
 
 /// Configuration and state in `state.sqlite3`.
