@@ -187,8 +187,10 @@ fn list_conversations(session: &mut Session, args: &Value) -> Result<Value, Modu
     }
     let mut found = Vec::new();
     // On an account with many conversations the walk alone can take the whole call: a query keeps
-    // time for naming the 1:1 chats, which are what a query by a person's name looks for.
-    let reserve = if query.is_some() { NAMING_TIME } else { Duration::ZERO };
+    // time for naming the 1:1 chats, which are what a query by a person's name looks for. A query
+    // for another kind has no chat to name and walks the whole time.
+    let names_chats = query.is_some() && kind.is_none_or(|k| k == kind_name(ConversationKind::Direct));
+    let reserve = if names_chats { NAMING_TIME } else { Duration::ZERO };
     conversations(session, 1, true, reserve, |c| {
         if kind.is_none_or(|k| k == kind_name(c.kind)) {
             let title = title(&c, &me);
