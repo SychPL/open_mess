@@ -64,6 +64,18 @@ impl Teams {
         next_message(&mut self.events, &self.fake).await
     }
 
+    /// Signed in, for a call that uses up the module's whole budget against a slow service: the
+    /// host's call limit is the daemon's (30 s), and a reply delayed by [`SLOW`] is far from the
+    /// read timeout.
+    async fn slow() -> Teams {
+        let data = tempfile::tempdir().unwrap();
+        let (fake, wam) = (Fake::start().await, Wam::new());
+        let limits = limits::Limits { call_timeout: limits::CALL_TIMEOUT, read_timeout: 5 * SLOW, ..limits::for_tests() };
+        let (module, events) = load_with(&fake, &wam, data.path(), None, None, limits).await;
+        module.sign_in().await.unwrap();
+        Teams { module, events, fake, wam, _data: data }
+    }
+
     /// The module signed in as the test user.
     async fn signed_in() -> Teams {
         let teams = Teams::start().await;
@@ -84,6 +96,9 @@ fn conversations_page(items: Vec<Value>) -> impl Fn(&fake::Seen) -> Option<Reply
 
 /// The longest a module timer waits in the polling tests, in milliseconds.
 const POLL: u32 = 300;
+/// How long the slow service of [`Teams::slow`] takes to answer: twenty pages of the conversation
+/// list take 18 s of the module's 20 s.
+const SLOW: Duration = Duration::from_millis(900);
 
 async fn load(
     fake: &Fake,
@@ -94,12 +109,26 @@ async fn load(
 ) -> (ModuleHandle, mpsc::Receiver<HostEvent>) {
     // Live captions wait for the call store within the module's budget, as in the daemon: the
     // host's own call limit, not the tests' shorter one.
-    let calls = if trouter.is_some() { limits::Limits { call_timeout: limits::CALL_TIMEOUT, ..limits::for_tests() } } else { limits::for_tests() };
-    let mut engine = Engine::with_limits(calls).unwrap().with_fake_wam(wam.hook());
+    let limits = if trouter.is_some() { limits::Limits { call_timeout: limits::CALL_TIMEOUT, ..limits::for_tests() } } else { limits::for_tests() };
+    load_with(fake, wam, data_dir, timer_cap, trouter, limits).await
+}
+
+/// [`load`] with the host's call limit and the network's read timeout from `limits`.
+async fn load_with(
+    fake: &Fake,
+    wam: &Wam,
+    data_dir: &Path,
+    timer_cap: Option<u32>,
+    trouter: Option<SocketAddr>,
+    limits: limits::Limits,
+) -> (ModuleHandle, mpsc::Receiver<HostEvent>) {
+    let read_timeout = limits.read_timeout;
+    let mut engine = Engine::with_limits(limits).unwrap().with_fake_wam(wam.hook());
     if let Some(cap) = timer_cap {
         engine = engine.with_timer_cap(cap);
     }
-    let mut net = Net::with_limits(AddressPolicy::AllowLoopbackForTests, limits::for_tests()).serving_hosts_from(fake.addr);
+    let net_limits = limits::Limits { read_timeout, ..limits::for_tests() };
+    let mut net = Net::with_limits(AddressPolicy::AllowLoopbackForTests, net_limits).serving_hosts_from(fake.addr);
     if let Some(trouter) = trouter {
         net = net.serving_websockets_from(trouter);
     }
@@ -334,36 +363,100 @@ async fn list_conversations_maps_kinds() {
 async fn a_direct_chat_the_user_wrote_last_in_is_found_by_name() {
     let teams = Teams::signed_in().await;
     let members_path = format!("/api/chatsvc/emea/v1/threads/{DIRECT}/members");
-    let members = json!({"members": [{"id": ME, "friendlyName": ME_NAME}, {"id": OTHER, "friendlyName": "Synthetic Person Two"}]});
-    let list =
-        vec![conversation(DIRECT, None, Some(numbered(101, DIRECT, ME, "<p>see you</p>"))), conversation(GROUP, Some("Synthetic group"), None)];
-    let path = members_path.clone();
+    let history_path = messages_path(DIRECT);
+    let last = numbered(103, DIRECT, ME, "<p>see you</p>");
+    let history = vec![last.clone(), numbered(102, DIRECT, ME, "<p>ok</p>"), numbered(101, DIRECT, OTHER, "<p>hi</p>")];
+    let list = vec![conversation(DIRECT, None, Some(last.clone())), conversation(GROUP, Some("Synthetic group"), None)];
+    // The members list as the service sends it: ids, no names ("Live results" 7).
+    let members = json!({"members": [{"id": ME, "role": "Admin"}, {"id": OTHER, "role": "Admin"}]});
+    let (path, members_at) = (history_path.clone(), members_path.clone());
     teams.fake.on(move |s| {
         if s.path == CHAT_PATH {
             Some(Reply::json(page("conversations", list.clone(), None)))
+        } else if s.path == path {
+            Some(Reply::json(page("messages", history.clone(), None)))
         } else {
-            (s.path == path).then(|| Reply::json(members.clone()))
+            (s.path == members_at).then(|| Reply::json(members.clone()))
         }
     });
-    // The list names the chat after no one: its members do.
+    // The list names the chat after no one: the other person's message further back does.
     let found = teams.call("list_conversations", json!({"query": "person two"})).await.unwrap();
     assert_eq!(ids(&found, "id"), [DIRECT]);
     assert_eq!(found["items"][0]["untrusted"], json!({"title": "Synthetic Person Two"}));
+    assert!(teams.fake.requests(&members_path).is_empty());
     // Without a query nothing more is asked for.
-    let asked = teams.fake.requests(&members_path).len();
+    let asked = teams.fake.requests(&history_path).len();
     assert_eq!(ids(&teams.call("list_conversations", json!({})).await.unwrap(), "id"), [DIRECT, GROUP]);
-    assert_eq!(teams.fake.requests(&members_path).len(), asked);
-    // Members in a shape the module does not know: an explicit error, not a chat silently left out.
-    let list = vec![conversation(DIRECT, None, Some(numbered(101, DIRECT, ME, "<p>see you</p>")))];
+    assert_eq!(teams.fake.requests(&history_path).len(), asked);
+    // A first page with nothing from the other person, or one that may not be read, leaves the
+    // chat nameless.
+    for answer in [Some(page("messages", vec![last.clone()], None)), None] {
+        let (list, path) = (vec![conversation(DIRECT, None, Some(last.clone()))], history_path.clone());
+        teams.fake.on(move |s| {
+            if s.path == CHAT_PATH {
+                Some(Reply::json(page("conversations", list.clone(), None)))
+            } else {
+                (s.path == path).then(|| answer.clone().map_or_else(|| Reply::status(403), Reply::json))
+            }
+        });
+        assert!(ids(&teams.call("list_conversations", json!({"query": "person two"})).await.unwrap(), "id").is_empty());
+    }
+    // A page in a shape the module does not know: an explicit error, not a chat silently left out.
+    let list = vec![conversation(DIRECT, None, Some(last))];
     teams.fake.on(move |s| {
         if s.path == CHAT_PATH {
             Some(Reply::json(page("conversations", list.clone(), None)))
         } else {
-            (s.path == members_path).then(|| Reply::json(json!({"roster": []})))
+            (s.path == history_path).then(|| Reply::json(json!({"roster": []})))
         }
     });
     let unknown = teams.call("list_conversations", json!({"query": "person two"})).await;
     assert!(matches!(module_error(unknown), ModuleError::Incompatible(_)));
+}
+
+#[tokio::test]
+async fn a_query_keeps_time_to_name_direct_chats() {
+    let teams = Teams::slow().await;
+    let next = format!("{CHAT}/v1/users/ME/conversations?view=msnp24Equivalent&pageSize=50&startTime=1&syncState=older");
+    // Four 1:1 chats the user wrote last in, each with the other person's message further back.
+    let chats: Vec<String> =
+        (1..=4).map(|i| format!("19:00000000-0000-0000-0000-00000000000{i}_00000000-0000-0000-0000-000000000002@unq.gbl.spaces")).collect();
+    let newest: Vec<Value> = chats.iter().map(|id| conversation(id, None, Some(numbered(102, id, ME, "<p>see you</p>")))).collect();
+    let histories: Vec<(String, Value)> = chats
+        .iter()
+        .map(|id| (messages_path(id), page("messages", vec![numbered(102, id, ME, "<p>see you</p>"), numbered(101, id, OTHER, "<p>hi</p>")], None)))
+        .collect();
+    // A slow service and pages without end: without time kept for naming, the walk takes nearly
+    // the whole call and leaves room for a chat or two. With it, the four take under half of it.
+    teams.fake.on(move |s| {
+        if s.path == CHAT_PATH {
+            let items = if s.query.contains("syncState=older") { vec![conversation(GROUP, Some("Synthetic group"), None)] } else { newest.clone() };
+            Some(Reply::json(page("conversations", items, Some(&next))).delayed(SLOW))
+        } else {
+            histories.iter().find(|(path, _)| s.path == *path).map(|(_, history)| Reply::json(history.clone()).delayed(SLOW))
+        }
+    });
+    let found = teams.call("list_conversations", json!({"query": "person two"})).await.unwrap();
+    assert_eq!(ids(&found, "id"), chats);
+}
+
+#[tokio::test]
+async fn a_query_for_another_kind_walks_the_whole_time() {
+    let teams = Teams::slow().await;
+    let next = format!("{CHAT}/v1/users/ME/conversations?view=msnp24Equivalent&pageSize=50&startTime=1&syncState=older");
+    // The same slow service and pages without end; the channel the query looks for is on page 16,
+    // past where a walk that kept time for naming would stop (page 14). No 1:1 chat is asked for,
+    // so there is nothing to name and nothing to keep time for.
+    let pages = AtomicUsize::new(0);
+    teams.fake.on(move |s| {
+        (s.path == CHAT_PATH).then(|| {
+            let late = pages.fetch_add(1, Ordering::SeqCst) + 1 == 16;
+            let item = if late { conversation(CHANNEL, Some("Synthetic channel"), None) } else { conversation(GROUP, Some("Synthetic group"), None) };
+            Reply::json(page("conversations", vec![item], Some(&next))).delayed(SLOW)
+        })
+    });
+    let found = teams.call("list_conversations", json!({"kind": "channel", "query": "synthetic"})).await.unwrap();
+    assert_eq!(ids(&found, "id"), [CHANNEL]);
 }
 
 #[tokio::test]
