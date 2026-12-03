@@ -41,6 +41,7 @@ function button(label, action, className) {
   node.type = "button";
   node.addEventListener("click", async () => {
     node.disabled = true;
+    clearError();
     try {
       await action();
       await renderFooter();
@@ -800,6 +801,8 @@ async function refreshSignIn() {
       button(tr("Nie zezwalaj", "Don't allow"), () => call("sign_in_answer", { request_id: prompt.id, reply: "cancelled" }), "danger"),
     );
     dialog.append(row);
+    // The refusal, so that Enter never allows a host by accident.
+    row.lastChild.focus();
     return;
   } else if (prompt.kind === "wam-pick") {
     const answer = (done) => () => call("sign_in_answer", { request_id: prompt.id, reply: { done } });
@@ -819,6 +822,7 @@ async function refreshSignIn() {
   const row = el("div", null, "row");
   row.append(button(tr("Anuluj", "Cancel"), () => call("sign_in_answer", { request_id: prompt.id, reply: "cancelled" }), "danger"));
   dialog.append(row);
+  dialog.querySelector("button").focus();
 }
 
 /** One refresh at a time, in order, so an older answer never undoes a newer one. */
@@ -954,7 +958,7 @@ function ruleForm(accounts, existing, done) {
     quiet_ms: 60000,
     max_delay_ms: 300000,
   };
-  const card = el("div", null, "card");
+  const card = el("div", null, "card form");
   card.append(el("h2", existing ? tr("Zmień regułę", "Change the rule") : tr("Nowa reguła", "New rule")));
   const platform = accounts.map((item) => [item.id, item.display_name + " (" + item.id + ")"]);
   // Its options follow the condition: see showCondition.
@@ -1081,12 +1085,17 @@ async function renderTriggers() {
   );
   const editor = el("div");
   const close = async () => renderTriggers();
+  // The form is above the rules: a rule far down the list would open it out of sight.
+  const edit = (rule) => {
+    editor.replaceChildren(ruleForm(accounts, rule, close));
+    editor.scrollIntoView({ block: "nearest" });
+  };
   // The window runs on Windows, which keeps the local recordings: a rule can wait for them without
   // any account (spec 2026-11-27-recording-trigger, 5.1).
   if (accounts.length === 0) {
     root.append(el("p", tr("Reguły wiadomości należą do kont; bez konta reguła może czekać tylko na nagrania lokalne.", "Message rules belong to accounts; without one a rule can wait only for the local recordings."), "muted"));
   }
-  root.append(button(tr("Dodaj regułę", "Add rule"), () => editor.replaceChildren(ruleForm(accounts, null, close)), "primary"));
+  root.append(button(tr("Dodaj regułę", "Add rule"), () => edit(null), "primary"));
   root.append(editor);
   if (rules.length === 0) root.append(el("p", tr("Nie ma jeszcze żadnej reguły.", "No rules yet."), "muted"));
   for (const rule of rules) {
@@ -1098,7 +1107,7 @@ async function renderTriggers() {
     title.append(el("strong", conditionText(rule.condition)), el("div", who + (rule.enabled ? "" : tr(" (wyłączona)", " (off)")), "muted"));
     head.append(
       title,
-      button(tr("Zmień", "Change"), () => editor.replaceChildren(ruleForm(accounts, rule, close))),
+      button(tr("Zmień", "Change"), () => edit(rule)),
       button(tr("Usuń", "Remove"), async () => {
         if (!confirm(tr("Usunąć regułę?", "Remove the rule?"))) return;
         await call("delete_rule", { id: rule.id });
@@ -1264,14 +1273,39 @@ let shownRecording = null;
 
 // Call recording (spec 2026-10-28-local-transcription, 4.6): the settings, the model and the
 // recordings. A transcript is other people's speech: it goes in through `el` only.
-async function renderRecording() {
+async function renderRecording(poll = false) {
+  clearTimeout(recordingTimer);
   const [model, recording] = await Promise.all([call("model_status"), call("recordings")]);
-  const root = content("recording");
-  root.replaceChildren();
-  renderCaptionsKept(root, recording);
-  renderRecordingSettings(root, recording);
-  renderCaptionsSettings(root, recording);
+  const page = content("recording");
+  // A progress refresh keeps the settings cards the user changed and has not saved yet, or is in;
+  // every other draw (opening the section, a save) builds them again from the daemon's state.
+  const editing = recordingDirty || recordingCards.some((card) => card.contains(document.activeElement));
+  const kept = poll && editing ? recordingCards : null;
+  // Kept cards never leave the page: taking one out would take the focus from a field being typed in.
+  if (kept) {
+    for (const node of [...page.childNodes]) if (!kept.includes(node)) node.remove();
+  } else {
+    page.replaceChildren();
+  }
+  const head = document.createDocumentFragment();
+  renderCaptionsKept(head, recording);
+  page.prepend(head);
+  if (!kept) {
+    recordingDirty = false;
+    recordingCards = [];
+    for (const settings of [renderRecordingSettings, renderCaptionsSettings]) {
+      const card = el("div", null, "card");
+      settings(card, recording);
+      if (!card.hasChildNodes()) continue;
+      for (const type of ["input", "change"]) card.addEventListener(type, () => (recordingDirty = true));
+      recordingCards.push(card);
+      page.append(card);
+    }
+  }
+  const root = el("div", null, "card");
+  page.append(root);
   root.append(
+    el("h2", tr("Model transkrypcji", "Transcription model")),
     el(
       "p",
       tr("Rozmowy są zamieniane na tekst na tym komputerze, modelem Whisper (large-v3-turbo, licencja MIT). Model pobiera się raz, z Hugging Face; każdy plik jest sprawdzany sumą kontrolną.", "Calls are turned into text on this computer, with the Whisper model (large-v3-turbo, MIT licence). The model is downloaded once, from Hugging Face; every file is checked against its checksum."),
@@ -1302,15 +1336,22 @@ async function renderRecording() {
       }, "danger"),
     );
   }
-  root.append(buttons);
-  renderRecordings(root, recording);
+  if (buttons.hasChildNodes()) root.append(buttons);
+  renderRecordings(page, recording);
   // Progress while the section is open.
   const busy = recording.active || recording.recordings.some((item) => ["transcribing", "waiting", "recording"].includes(item.state));
-  if (download.state === "running" || busy) {
-    setTimeout(() => {
-      if (current === "recording") renderRecording().catch(showError);
-    }, 2000);
-  }
+  if (download.state === "running" || busy) recordingTimer = setTimeout(pollRecording, 2000);
+}
+
+/** The one timer of the section's progress: every draw of the section starts it again. */
+let recordingTimer = null;
+/** Whether a setting of the section was changed and not saved: drawing it again would undo the change. */
+let recordingDirty = false;
+/** The settings cards on the page, which a progress refresh keeps while they are being edited. */
+let recordingCards = [];
+
+function pollRecording() {
+  if (current === "recording") renderRecording(true).catch(showError);
 }
 
 function renderRecordingSettings(root, recording) {
@@ -1320,6 +1361,7 @@ function renderRecordingSettings(root, recording) {
   const autoLabel = el("label", null, "row");
   autoLabel.append(auto, el("span", tr("Nagrywaj rozmowy Teams automatycznie", "Record Teams calls automatically")));
   root.append(
+    el("h2", tr("Nagrywanie dźwięku", "Audio recording")),
     autoLabel,
     el(
       "p",
@@ -1386,8 +1428,7 @@ function renderCaptionsSettings(root, recording) {
   auto.checked = recording.captions_auto;
   const autoLabel = el("label", null, "row");
   autoLabel.append(auto, el("span", tr("Zapisuj napisy rozmów Teams automatycznie", "Keep the captions of Teams calls automatically")));
-  const language = el("input");
-  language.value = recording.captions_language;
+  const language = input("text", recording.captions_language);
   const languageLabel = el("label", null, "row");
   languageLabel.append(el("span", tr("Język napisów, gdy rozmowa nie ma żadnego", "Captions language when a call has none")), language);
   root.append(
@@ -1544,6 +1585,8 @@ async function show(section) {
   clearError();
   for (const node of document.querySelectorAll("#menu button")) {
     node.classList.toggle("active", node.dataset.section === section);
+    if (node.dataset.section === section) node.setAttribute("aria-current", "page");
+    else node.removeAttribute("aria-current");
   }
   for (const node of document.querySelectorAll("main section")) {
     node.hidden = node.id !== section;
