@@ -73,19 +73,18 @@ source-path literals in the binaries say the package was built from Meta's `fbso
   WebView2 window: the bootstrap URL is
   `https://web.whatsapp.com/spin?subplatform=win_hybrid&revision=` (string in `WhatsApp.Root.dll`),
   and dev environments exist: `https://dev-web.whatsapp.com/`,
-  `https://dev-web.my-od.whatsapp.com/` (same file). `subplatform=win_hybrid` is the
-  architecture's own name: the web client renders, the native side owns the session.
+  `https://dev-web.my-od.whatsapp.com/` (same file). The `win_hybrid` label alone does not
+  identify which process manages the chat session.
 - **CONFIRMED** the native side ships the complete protocol stack:
   `WhatsApp.Networking.dll` contains the socket transport, the binary XMPP writer/reader and the
   stanza builders (sections 3-6), and `WhatsApp.Root.dll` hosts a bridge layer between the two
-  (section 7). **CHANGED, live (2026-12-16, "Live results" 2):** the stack is not what holds the
-  chat session. At run time the web view keeps the long-lived connection (TCP to the
-  `web.whatsapp.com` address, on port 5222 in one cold start, on 443 in another), while the
-  native process opens two TCP 443 connections within 2 s of every start and closes them about
-  110 s later; it holds no socket while messages are sent and received from the window. The
-  config property `web_is_direct_connection_for_plm_transparent` (`WhatsApp.Networking.dll`) is
-  the switch that lets the web view connect by itself. What the two native start-up connections
-  carry is **UNCONFIRMED** (their SNI was not captured yet).
+  (section 7).
+- **CHANGED, live (2026-12-16, "Live results" 2 and 5):** the web view held the long-lived
+  TCP connection in all three observed starts. The second run identifies the server on port
+  443 by SNI as `web.whatsapp.com`. This is the strongest candidate for the chat connection.
+  Socket ownership does not establish where application messages are processed. The role of
+  `web_is_direct_connection_for_plm_transparent` (`WhatsApp.Networking.dll`) and the purpose
+  of the two native start-up connections remain **UNCONFIRMED**.
 - **CONFIRMED** the process model: `WhatsApp.Root.exe` is also a COM background task server
   (`-RegisterForBGTaskServer /nowindow /pushnotification`, class `082f08a8-...`, manifest) and the
   toast activator (`----AppNotificationActivated:`, class `bebd6a5e-...`), plus a startup task
@@ -126,14 +125,14 @@ source-path literals in the binaries say the package was built from Meta's `fbso
   followed by chunked framing; the reader also handles `0\r\n\r\n` (chunk terminator). This is
   the classic WhatsApp streaming transport: one socket, request framed as HTTP, responses
   streamed as binary frames.
-- **CHANGED, live (2026-12-16, "Live results" 2 and 4):** the session was not seen on
-  `c.whatsapp.net`. That name and `e1`-`e8.whatsapp.net` resolve to four addresses of a shared
-  accelerator, and the client never connected to them. The web view's long-lived connection goes
-  to the address `web.whatsapp.com` shares with `static.whatsapp.net`, `mmg.whatsapp.net`,
+- **CHANGED, live (2026-12-16, "Live results" 2, 4 and 5):** the session was not seen on
+  `c.whatsapp.net`. That name and `e1`-`e7.whatsapp.net` resolved to four addresses of a shared
+  accelerator. The watcher saw no connections to those addresses. The web view's long-lived
+  connection goes to the address `web.whatsapp.com` shares with `static.whatsapp.net`, `mmg.whatsapp.net`,
   `pps.whatsapp.net`, `call.whatsapp.com`, `wa.me` and `www.whatsapp.com` (`185.60.217.53`, PTR
   `whatsapp-cdn-shv-01-ber1.fbcdn.net`, IPv6 `2a03:2880:f236:c6:face:b00c:0:167`). The native
-  start-up connections go to `150.171.109.53` and to an address in `4.207`-`4.209.24x.x`, neither
-  with a PTR record nor among the resolved names.
+  start-up connections went to `150.171.109.53` and either `4.207.24.68` or `4.209.244.239`.
+  The DNS checks did not identify these hosts.
 - **CONFIRMED** raw sockets are used (`System.Net.Sockets` in `WhatsApp.Networking.dll`
   references; `direct_connection`, `routing_info`, `edge_routing`, `fallback_hostname`,
   `fallback_ip4`, `fallback_ip6`, `media_conn`, `download_buckets`, `max_buckets`,
@@ -141,8 +140,11 @@ source-path literals in the binaries say the package was built from Meta's `fbso
   and alternate edges in-band.
 - **CONFIRMED** media hosts `mmg.whatsapp.net` and `mmg-fallback.whatsapp.net`
   (`WhatsApp.Networking.dll`).
-- **UNCONFIRMED** whether the socket is TLS-wrapped (port, cipher): no TLS configuration string
-  was found; the transport could be TLS-wrapped by the platform layer. Needs live capture.
+- **CONFIRMED LIVE (2026-12-16, "Live results" 5):** the long-lived WebView2 connection to
+  `web.whatsapp.com` on TCP 443 negotiated TLS 1.3 with `TLS_AES_128_GCM_SHA256`. The client
+  offered only `http/1.1` via ALPN. The selected application protocol, any WebSocket upgrade
+  and use of the native request shown above remain **UNCONFIRMED**. TCP 5222 was absent in
+  this run.
 
 ## 4. Wire format: binary XMPP
 
@@ -186,8 +188,8 @@ source-path literals in the binaries say the package was built from Meta's `fbso
   (ActivatableClass, `AppxManifest.xml`). The Rust media layer and VoIP layer also handle
   encrypted payloads (`shouldEncryptBeforeSending`, decryption-failure events).
 - **UNCONFIRMED** the actual handshake: no `Noise_...` protocol-name string was found in any
-  shipped binary (byte scan over all copied DLLs, ASCII and UTF-16). Either the handshake is
-  TLS-wrapped at the platform layer, or its material is obfuscated/native. Needs live capture.
+  shipped binary (byte scan over all copied DLLs, ASCII and UTF-16). The TLS handshake in
+  "Live results" 5 tells us nothing about an additional application handshake inside TLS.
 
 ## 6. Smax: the typed session layer
 
@@ -256,9 +258,10 @@ source-path literals in the binaries say the package was built from Meta's `fbso
   - `WebUpdateBridge`: `requestUpdate`, `requestUpdateEvent`.
   - `OdsBridge`: `incr`, `incrRequested`, `getAllKeyNames` (analytics counters).
   - `WamBridge` (`WhatsApp.Root\Bridge\WamController.cs`): analytics event export.
-- **CONFIRMED LIVE (2026-12-16, "Live results" 3):** the web view loads `web.whatsapp.com` and
-  `static.whatsapp.net` over HTTP/3 (QUIC on UDP 443): TLS 1.3, `TLS_AES_128_GCM_SHA256`, key
-  share groups X25519MLKEM768 (0x11ec) and x25519, ALPN `h3`.
+- **CONFIRMED LIVE (2026-12-16, "Live results" 3 and 5):** QUIC connections to
+  `web.whatsapp.com` and `static.whatsapp.net` on UDP 443 used TLS 1.3,
+  `TLS_AES_128_GCM_SHA256`, with X25519MLKEM768 (0x11ec) and x25519 key shares offered.
+  The client offered HTTP/3 (`h3`). The summaries do not show the server's ALPN choice.
 - **UNCONFIRMED** the dispatch schema (JSON shape, error channel) and whether the bridge is
   restricted to `web.whatsapp.com` (a bare `.whatsapp.com` string exists in `WhatsApp.Root.dll`;
   enforcement not proven). Needs live capture or decompile of `DispatchAdapter`.
@@ -380,12 +383,10 @@ source-path literals in the binaries say the package was built from Meta's `fbso
 
 Everything open_mess will depend on:
 
-1. Which process holds the session socket - settled at process level ("Live results" 2): the web
-   view; the native process has a start-up phase of two 443 connections. Still open: what those
-   two carry (their SNI), and why the web view used port 5222 in one cold start and 443 in
-   another.
-2. TLS or raw framing on the session socket (the web view's TCP 5222 or 443), and the handshake
-   (sections 3 and 5): the stream has to be captured from its first byte.
+1. The host names and purpose of the two native start-up connections, and what determines
+   the choice of TCP 5222 or 443 for the long-lived WebView2 connection.
+2. The transport on TCP 5222 and the application protocol on each port. The TLS result for
+   TCP 443 ("Live results" 5) only establishes the outer transport for that connection.
 3. The token dictionary of the binary XMPP writer (section 4).
 4. The linking sequence for a new device (`pair-device`, certificates, OTP page flow).
 5. smax message framing inside the stream, and the `UnifiedSession` shape.
@@ -410,18 +411,19 @@ written anywhere.
   shortcut here, and none must be built.
 - An open_mess module for WhatsApp would talk to WhatsApp's servers with its own linked-device
   session, never by driving the installed app's web view or reading its storage. Whether the
-  installed app itself runs the session natively or in its web view ("Live results" 2) does not
-  change that, but decides which code open_mess has to mirror.
+  installed app processes messages natively or in its web view remains open ("Live results"
+  2 and 5).
 
 ## Live results
 
 Observed on the user's own machine with the user present. Nothing here contains a token, account
 id, JID, phone number or message text: items 1 and 2 read only the process and connection tables
-of Windows and public DNS, item 3 carries TLS parameters and packet counts. Server addresses are
-given as observed on that day; they change.
+of Windows and public DNS. Items 3 and 5 include packet metadata. Server addresses are given
+as observed on that day. Items 2 and 3 rely on observations recorded before the original
+first-run files were accidentally deleted. The surviving local copies were reconstructed
+from the transcript. Item 5 uses the original second-run reports.
 
-1. **Which process holds the session socket - not settled by a snapshot** (2026-12-16, one
-   snapshot of the TCP table, no packets captured; settled at process level by item 2).
+1. **Idle snapshot** (2026-12-16, one snapshot of the TCP table, no packets captured).
    - `WhatsApp.Root.exe` (running since 2026-12-13) owned **no** TCP socket at all. One
      `msedgewebview2.exe` child of it held one established connection to port 443, to an address
      that `web.whatsapp.com`, `mmg.whatsapp.net`, `pps.whatsapp.net` and `www.whatsapp.com` all
@@ -434,9 +436,9 @@ given as observed on that day; they change.
      `web.whatsapp.com`, `www.whatsapp.com`, `call.whatsapp.com` and `wa.me` resolve;
      `static.whatsapp.com` and `media.whatsapp.net` do not.
 
-2. **Which process holds the session socket - the web view; the native process only around
-   start** (2026-12-16, run `20261216-213026`: the process and TCP tables polled every 40 ms for
-   387 s, two cold starts, no packets; then a snapshot at 21:53 taken by the live pipeline's own
+2. **Long-lived TCP connection held by the web view** (2026-12-16, run `20261216-213026`:
+   process and TCP tables polled for 387 s across two cold starts, with packet coverage
+   limited to item 3, then a snapshot at 21:53 taken by the live pipeline's own
    test). Times count from the moment `WhatsApp.Root.exe` appears in the process table, which the
    poller can notice up to about 2 s late.
    - Cold start 1 (the app was not running before). Native: TCP 443 to `150.171.109.53` at
@@ -461,13 +463,13 @@ given as observed on that day; they change.
      port 5222 in start 2, on 443 in start 1. The two native 443 connections are a start-up phase
      of about 110 s to addresses without PTR records (`150.171.109.53` at both starts,
      `4.207.24.68` / `4.209.244.239`). The `40.101.112.x` addresses have no PTR record either.
-     What each of these carries is open until their SNI is captured.
+     The first run did not establish the host names or purpose of these connections.
 
-3. **QUIC from the web view** (2026-12-16, the 0.7 s of packets that passed the address filter of
-   run `20261216-213026`). `web.whatsapp.com` and `static.whatsapp.net` over HTTP/3: TLS 1.3,
-   `TLS_AES_128_GCM_SHA256` (0x1301), key share groups X25519MLKEM768 (0x11ec) and x25519, ALPN
-   `h3`; 152 packets of 117 kB and 152 packets of 127 kB in the first second after the web view
-   started.
+3. **QUIC at start-up** (2026-12-16, the 0.7 s of packets that passed the address filter of
+   run `20261216-213026`). The client offered `h3` over QUIC to `web.whatsapp.com` and
+   `static.whatsapp.net`. Both connections used TLS 1.3 with `TLS_AES_128_GCM_SHA256`
+   (0x1301). The client offered key shares for X25519MLKEM768 (0x11ec) and x25519.
+   The summary recorded 152 packets for each host (117 kB and 127 kB respectively).
 
 4. **Public DNS on 2026-12-16.** `web.whatsapp.com`, `static.whatsapp.net`, `mmg.whatsapp.net`,
    `pps.whatsapp.net`, `call.whatsapp.com`, `wa.me` and `www.whatsapp.com` all resolve to
@@ -478,5 +480,26 @@ given as observed on that day; they change.
    `c.whatsapp.net` and `e1`-`e7.whatsapp.net` resolve to four other addresses
    (`15.197.210.208`, `3.33.252.61`, `15.197.206.217`, `3.33.221.48`) of a shared anycast
    accelerator (owner **UNCONFIRMED**); `w1`-`w8.web.whatsapp.com` do not resolve. The client
-   connected to none of these by name: its connections went to the first group's address and to
-   the unnamed addresses of item 2.
+   showed no TCP connection to those four addresses in the watcher data.
+
+5. **Cold start with packet metadata** (2026-12-16, run `20261216-215920`). Times below
+   use the first packet as zero. The packet summary spans 357.5 s and retains eight TCP
+   and eight QUIC streams. The process watcher ran for 358.9 s and recorded ten TCP
+   connections, all on port 443.
+   - Stream 3: WebView2, TCP 443, SNI `web.whatsapp.com`. The SYN, ClientHello and
+     ServerHello were observed. TLS 1.3 selected `TLS_AES_128_GCM_SHA256` (0x1301).
+     The only ALPN offer was `http/1.1`. The 148 packets span +22.1 to +344.2 s, across
+     the text, image, download and idle markers. No FIN or RST was observed. The watcher
+     still listed the socket as established at the end. The last packet time does not
+     establish a close time.
+   - The native process opened TCP 443 to `150.171.109.53` and `4.209.244.239` at +21.4
+     and +21.7 s. Both disappeared by +131.4 s, partway through the text step (+72.4 to
+     +227.2 s). Neither appears in the retained packet streams. Their SNI and transport
+     remain unknown. All eight retained TCP streams belong to WebView2.
+   - Two shorter WebView2 connections to the same address as stream 3 used distinct SNI
+     names: `dit.whatsapp.net` at +224.2 s and `webtp.whatsapp.net` at +257.7 s. The latter
+     began during the download step. Timing alone cannot identify the contents of either
+     connection or assign individual messages to stream 3.
+   - The QUIC streams offered `h3` for `web.whatsapp.com`, `static.whatsapp.net` and
+     `www.whatsapp.com`. The summary matched UDP by local port and lists no process name
+     for those streams. No TCP 5222 connection was observed in this run.
