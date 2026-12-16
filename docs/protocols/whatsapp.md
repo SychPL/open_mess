@@ -379,6 +379,24 @@ source-path literals in the binaries say the package was built from Meta's `fbso
 - **CONFIRMED** share target (any file type, `URI`/`Text` formats) and contacts capability
   (manifest).
 
+## Public web client, 2026-12-16
+
+**CONFIRMED (static only).** The signed-out [web application](https://web.whatsapp.com/)
+referenced a public script on `static.whatsapp.net` with SHA-256
+`d2e0b9b5f3bd0badf60d986807da86c2153dbb8baf7048404d2ddb5597ab4374`.
+Two definitions in that file, `WASocketTransport` and `WAWebOpenSocket`, each construct a
+WebSocket and set its binary type to `arraybuffer`. REA analyzed the script as inert source
+(`ev_73cf894a...`, partial graph). A second REA pass on just these two definitions
+(`ev_ef76dfe3...`, two request relations) reduced the scope. The constructor and binary
+type assignments were checked against the original script. No application code was run.
+
+**UNCONFIRMED.** Static support for binary WebSocket messages does not identify the protocol
+of Desktop stream 3, establish which branches run during linking, or prove that a third-party
+device can link. [Meta's description of multiple devices](https://engineering.fb.com/2021/07/14/security/whatsapp-multi-device/)
+describes independent connections for companion devices. The documented
+[Business Platform](https://developers.facebook.com/documentation/business-messaging/whatsapp/overview)
+is for business numbers. Neither reference provides a personal-account client API for open_mess.
+
 ## Needs live capture
 
 Everything open_mess will depend on:
