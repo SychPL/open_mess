@@ -1,0 +1,383 @@
+# WhatsApp Desktop client protocol
+
+Status: sections 1-13 (2026-12-16) come from static analysis of the installed package: no
+account was signed in for them, no request was sent to any WhatsApp service, and nothing from
+the official client's user data (`%LOCALAPPDATA%\Packages\5319275A.WhatsAppDesktop_...\`) or any
+browser profile was read. Everything that open_mess will depend on still needs one redacted live
+capture before code relies on it (AGENTS.md, "Protocol facts are verified, not remembered").
+
+Every fact carries one marker:
+
+- **CONFIRMED** - present in the shipped client code or configuration; evidence given.
+- **UNCONFIRMED** - static analysis could not settle it; see "Needs live capture".
+
+"Shipped code does X" never proves the server accepts X from a different client.
+
+## Sources and method
+
+| Artifact | Identity (sha256, first bytes) |
+| --- | --- |
+| Package | `5319275A.WhatsAppDesktop_2.2647.101.0_x64__cv1g1gvanyjgm`, WinUI 3 full-trust app |
+| `AppxManifest.xml` | `c38d5e518f596b59...` |
+| `WhatsApp.Root.exe` | `36ae9bb2ef78afaf...` (.NET 8 app host, 8.0.15 per `WhatsApp.Root.deps.json`) |
+| `WhatsApp.Root.dll` | `05a81a05f4bf3313...` (managed, app layer) |
+| `WhatsApp.Core.dll` | `2a84c930b9896153...` (managed, 5.4 MB, business logic and storage) |
+| `WhatsApp.Networking.dll` | `e24a38a804b79c59...` (managed, 493 KB, the wire protocol) |
+| `WinRTAdapter.dll` | `ea3a9df5b65ed5b7...` (native C++/WinRT, the JS bridge) |
+| `WhatsAppNative.dll` | `eaba0260aac2433c...` (native: media, Curve25519, SQLite, regex) |
+| `WhatsAppNative.Voip.dll` | `93c341300c9532d7...` (native, 13.8 MB: WebRTC) |
+| `WhatsAppRust.dll` | `31bb5d27d6fd83fe...` (Rust media library) |
+| `Extensions\CodeVerify\Chrome\` | manifest v3 "Code Verify" 4.0.0 |
+| `Extensions\Zoom\` | manifest v3 "Zoom" 1.0.0 |
+
+REA was the primary tool. What it produced, by Evidence id:
+
+| Evidence | Operation and input | What it established |
+| --- | --- | --- |
+| `ev_5e257c91...` | `inspect_managed_artifact` on `WhatsApp.Networking.dll` | managed PE, .NETStandard 2.0, 805 TypeDefs, 2816 methods, refs only `netstandard`, `System.Reactive`, `WhatsApp.Core` |
+| `ev_18bf43ea...` | `inspect_managed_artifact` on `WhatsApp.Core.dll` | managed PE; metadata (4.5 MB) exceeds the 64 MB representation budget: member facts unknown to REA |
+| `ev_1d19fd1a...` | `inspect_managed_members` on `WhatsApp.Root.dll` | unavailable, same budget reason |
+| `ev_b970fa30...` | `inspect_managed_members` on `WhatsApp.Networking.dll` | unavailable, same budget reason |
+| `ev_c12a80fa...` | `inspect_managed_members` on `WinRTAdapter.dll` | the PE has no CLI metadata: WinRTAdapter is a native component, not managed |
+
+REA limits recorded so nobody repeats them:
+
+- Every `WhatsApp.*` managed assembly expands past REA's 64 MB metadata representation budget,
+  so member inspection returns `unavailable` for all of them. Only the artifact-level facts
+  (PE/CLI header, table row counts, assembly refs) came through where the metadata is small.
+- `WinRTAdapter.dll` is native C++/WinRT despite the name; its types are registered in
+  `AppxManifest.xml`, not in a managed assembly.
+
+Everything past those limits came from heap-level reads of the copies (scratch directory
+`%TEMP%\opencode\whatsapp-pkg`): a small ECMA-335 reader for the `#Strings` and `#US` heaps
+(namespaces, compiler names, string literals) and byte scans for ASCII/UTF-16 strings. Those
+facts cite the assembly and the location they were read from instead of an Evidence id. The
+source-path literals in the binaries say the package was built from Meta's `fbsource` tree
+(`D:\full-fbsource\whatsapp\windows\main\src\...`), and class names carry their file names
+(`WhatsApp.Networking\XMPP\BinTreeNodeWriter.cs`, `WhatsApp.Root\Bridge\WamController.cs`,
+`WhatsApp.Root\AppModel.cs` and others).
+
+## 1. Package layout and the hybrid architecture
+
+- **CONFIRMED** the app is a .NET 8 full-trust WinUI 3 application (`WhatsApp.Root.exe`,
+  `Windows.FullTrustApplication`, Windows App SDK 2.3.1, WebView2 1.0.3967.48 as an external
+  dependency; `AppxManifest.xml`, `WhatsApp.Root.deps.json`).
+- **CONFIRMED** the UI is the WhatsApp web client loaded from `https://web.whatsapp.com` in a
+  WebView2 window: the bootstrap URL is
+  `https://web.whatsapp.com/spin?subplatform=win_hybrid&revision=` (string in `WhatsApp.Root.dll`),
+  and dev environments exist: `https://dev-web.whatsapp.com/`,
+  `https://dev-web.my-od.whatsapp.com/` (same file). `subplatform=win_hybrid` is the
+  architecture's own name: the web client renders, the native side owns the session.
+- **CONFIRMED** the wire protocol runs natively in .NET, not in the web view:
+  `WhatsApp.Networking.dll` contains the socket transport, the binary XMPP writer/reader and the
+  stanza builders (section 3-6), and `WhatsApp.Root.dll` hosts a bridge layer between the two
+  (section 7). The web view would need its own socket only under a config switch
+  (`web_is_direct_connection_for_plm_transparent`, `WhatsApp.Networking.dll`) - **UNCONFIRMED**
+  whether any shipped config enables it.
+- **CONFIRMED** the process model: `WhatsApp.Root.exe` is also a COM background task server
+  (`-RegisterForBGTaskServer /nowindow /pushnotification`, class `082f08a8-...`, manifest) and the
+  toast activator (`----AppNotificationActivated:`, class `bebd6a5e-...`), plus a startup task
+  (manifest). One process family, no browser engine outside the window: the WebView2 browser
+  process exists only while the app runs.
+
+## 2. Sign-in and device linking
+
+- **CONFIRMED** the desktop is a *linked device*: protocol properties carried in server
+  responses include `pair-device`, `linked_device_max_count`, `linked_parent`,
+  `device-list`, `device_hash`, `device_fanout`, `deviceid`, `session_update`, `smax_id`
+  (string literals in `WhatsApp.Networking.dll`).
+- **CONFIRMED** JID families in the wire code: `@s.whatsapp.net` (phone-number JID), `@lid`
+  (LID, the second identity space), `g.us` (groups), `bot`, plus `addressing_mode` with values
+  `pn` and `lid` parsed in `StanzaParsers\AddressingModeParser.cs` - the server tells the client
+  which identity space a conversation is addressed in.
+- **CONFIRMED** OTP deep links `https://www.whatsapp.com/otp/code` and
+  `https://www.whatsapp.com/otp/copy/` (`WhatsApp.Networking.dll`) sit next to the device-linking
+  code.
+- **UNCONFIRMED** the full linking flow: the QR scan itself happens on the phone; the exact
+  registration request sequence (`iq` names, certificate handling) is not visible from string
+  literals alone. Needs live capture.
+- **UNCONFIRMED** whether the desktop can *create* an account, or only link: no account-creation
+  endpoint string was found.
+
+## 3. Transport
+
+- **CONFIRMED** the streaming transport opens with a literal HTTP-style request line
+  (`WhatsApp.Networking.dll`):
+
+  ```
+  POST /chat HTTP/1.1
+  Host: c.whatsapp.net
+  User-Agent: Mozilla/5.0 (compatible; WAChat/1.2; +http://www.whatsapp.com/contact)
+  Transfer-Encoding: chunked
+  ```
+
+  followed by chunked framing; the reader also handles `0\r\n\r\n` (chunk terminator). This is
+  the classic WhatsApp streaming transport: one socket, request framed as HTTP, responses
+  streamed as binary frames.
+- **CONFIRMED** raw sockets are used (`System.Net.Sockets` in `WhatsApp.Networking.dll`
+  references; `direct_connection`, `routing_info`, `edge_routing`, `fallback_hostname`,
+  `fallback_ip4`, `fallback_ip6`, `media_conn`, `download_buckets`, `max_buckets`,
+  `direct_path` node names in the same assembly): the server hands out per-bucket media hosts
+  and alternate edges in-band.
+- **CONFIRMED** media hosts `mmg.whatsapp.net` and `mmg-fallback.whatsapp.net`
+  (`WhatsApp.Networking.dll`).
+- **UNCONFIRMED** whether the socket is TLS-wrapped (port, cipher): no TLS configuration string
+  was found; the transport could be TLS-wrapped by the platform layer. Needs live capture.
+
+## 4. Wire format: binary XMPP
+
+- **CONFIRMED** the payload is WhatsApp's binary XMPP: a token-dictionary tree writer and
+  reader (`WhatsApp.Networking\XMPP\BinTreeNodeWriter.cs` path literal plus its error strings
+  "invalid token/length in getToken", "invalid list size in readListSize: token",
+  "bad nibble"), stream events `xmlstreamstart` / `xmlstreamend`, and list-size byte forms.
+- **CONFIRMED** node and attribute names in the dictionary (strings in `WhatsApp.Networking.dll`):
+  `iq`, `message`, `receipt`, `presence`, `ack`, `call`, `notification`, `usync`, `ping`,
+  `query`, `list`, `item`, `enc`, `key-index-list`, `key-index`, `keygen`, `identity`,
+  `registration`, `device-identity`, `handshake`, `stream:error`, `contacts`, `media`,
+  `offline`, `offline_preview`, `chatstate`, `config`, `props`, `abprops`, `appdata`,
+  `sidelist`, `multicast`, `md-msg-hist`, `md-app-state`, `privacy_token`, `verified_name`,
+  `verified_level`, `picture`, `w:profile:picture`, `w:gp2` (groups v2), `w:m`, `w:p`, `w:stats`,
+  `w:profile:picture` variants `thumbnail-image/video/document/link/gif`, `biz-cover-photo`,
+  `disappearing_mode`, `ephemeral`, `expire`, `ttl`, and stanza attributes (`to`, `from`, `id`,
+  `t`, `type`, `class`, `xmlns`, `notify`, `participant`, `edit`, `target`, `ts`, `count`,
+  `mode`, `duration`, `secret`-like fields).
+- **CONFIRMED** receipts exist as first-class nodes (`receipt` with `read`, `played`,
+  `delivery`, `readreceipts` strings, and `decrypt-fail`, `retry`, `in`, `out`, `active`,
+  `inactive`, `available`, `unavailable`, `composing`, `paused`, `error`, `conflict`,
+  `item-not-found`, `not-authorized`, `401` value strings). open_mess must never send the
+  consumption-horizon variants (AGENTS.md, "Never disturb the official clients"); they are
+  protocol surface the client can emit, so the rule has to be enforced in the host, not assumed
+  of the agent.
+- **CONFIRMED** attribute padding and stream control: `attribute_padding`, `heartbeat`,
+  `heartbeat interval-like` values (`1080`, `540`), `0`,`1`,`2`,`3` enum-ish strings.
+- **UNCONFIRMED** the exact token dictionary values (the writer's token tables are built from
+  code arrays, not string literals visible in the heap dump). Needs a decompile pass or live
+  capture.
+
+## 5. End-to-end encryption
+
+- **CONFIRMED** the Signal-style message envelopes are named in the wire code: `skmsg`
+  (SenderKeyMessage), `pkmsg` (PreKeySignalMessage), `enc` with `skmsg`/`pkmsg` values,
+  `key-index-list`, `keygen`, `device-identity`, `identity`, `signature`, `privacy_token`,
+  `resendEncRekeyRetry`, `resendOfferOnDecryptionFailure` (the last two on the VoIP bridge,
+  section 11).
+- **CONFIRMED** a native crypto primitive exists: `WhatsAppNative.Curve25519`
+  (ActivatableClass, `AppxManifest.xml`). The Rust media layer and VoIP layer also handle
+  encrypted payloads (`shouldEncryptBeforeSending`, decryption-failure events).
+- **UNCONFIRMED** the actual handshake: no `Noise_...` protocol-name string was found in any
+  shipped binary (byte scan over all copied DLLs, ASCII and UTF-16). Either the handshake is
+  TLS-wrapped at the platform layer, or its material is obfuscated/native. Needs live capture.
+
+## 6. Smax: the typed session layer
+
+- **CONFIRMED** `WhatsApp.Networking.dll` carries a generated, typed layer named `smax` over the
+  node protocol: namespaces `WhatsApp.Networking.Smax` and
+  `WhatsApp.Smax.Generated.<Domain>.<Direction>` with per-domain message classes
+  (from the `#Strings` heap of `WhatsApp.Networking.dll`):
+  - `Blocklists` (incoming/outgoing)
+  - `Bot` (incoming/outgoing)
+  - `Chatstate` (outgoing)
+  - `DirtyBits` (incoming/outgoing)
+  - `Groups` (incoming/outgoing)
+  - `Offline` (incoming: `ThreadMetadata`, ...)
+  - `Pings` (incoming/outgoing: `ClientResponseServerResponse`)
+  - `PreKeys` (incoming `Set` with `SetResponseSuccess`/`...PreKeySuccessVnameFailure`/`...RequestError`/`...ServerError`; outgoing)
+  - `Presence` (incoming `ServerUpdate`; outgoing)
+  - `Tos` (acceptance state set/query, incoming notifications)
+  - `UnifiedSession` (outgoing)
+- **CONFIRMED** generated handler classes per message (`...Handler`, `...ServerRequest`,
+  `...ResponseSuccess`, `...ResponseClientError`, `...ResponseServerError`) with their
+  `D:\full-fbsource\...` path literals; `smax:any` and `smax_id` string literals sit in the same
+  assembly. This is a request/response framework with per-domain codegen, not a hand-written
+  stanza pile.
+- **UNCONFIRMED** whether each smax message rides inside an ordinary `iq`/`message` node or
+  replaces the stanza encoding wholesale (the `UnifiedSession` domain suggests the latter for the
+  session core). Needs live capture.
+- **CONFIRMED** group details still parse on the node level (`StanzaParsers` `ParseGroupInfo`):
+  `subject`, `s_o`/`s_t` (subject author/time), `creation`, `creator`, `announce`, `locked`,
+  `support`, `suspended`, `member_add_mode`, `all_member_add`, `default_sub_group`, `parent`,
+  `linked_parent`, `growth_locked`, `limit_sharing_enabled`, `incognito`, `capi`,
+  `membership_approval_request`, `membership_approval_mode`, `group_join`, `size`, `addressing_mode`
+  (`WhatsApp.Networking.dll`).
+
+## 7. The web-view session and the bridge layer
+
+- **CONFIRMED** the web client talks to native through a dynamic WinRT dispatch adapter:
+  `WinRTAdapter.DispatchAdapter` with a factory per bridge
+  (`WinRTAdapter.dll`, `AppxManifest.xml`, and the `WinRTAdapter.XxxBridge` type-name strings in
+  `WhatsApp.Root.dll`). Bridges observed (`WinRTAdapter.dll` strings + manifest):
+  `AbPropsBridge`, `AppActivationBridge`, `BrowserExtentionsBridge`, `ClientKeyBridge`,
+  `ContactsBridge`, `DebugFeaturesBridge`, `LifecycleBridge`, `LinksPreviewBridge`,
+  `MediaFilesBridge`, `MediaTranscodingBridge`, `MetaConfigBridge`, `NativeAppStateBridge`,
+  `OdsBridge`, `PicturesBridge`, `PreferencesBridge`, `RateAppBridge`, `RingtoneBridge`,
+  `SQLiteBridge`, `ScalingControlBridge`, `ServerEncKeySaltBridge`, `SharesheetBridge`,
+  `SystemIntegrationsBridge`, `TouchpadFixBridge`, `VoipBridge`, `VoipSignalingBridge`,
+  `WamBridge`, `WebUpdateBridge`.
+- **CONFIRMED** bridge methods observed in `WinRTAdapter.dll` strings (selection):
+  - `SQLiteBridge`: `executeSqlite` (the web client's database access is native SQL execution).
+  - `ClientKeyBridge`: `getClientKey`, `setClientKey`, `clearClientKey`;
+    `ServerEncKeySaltBridge`: `getServerEncKeySalt`, `setServerEncKeySalt` - the database
+    encryption material is native-owned and handed to the web client on demand.
+  - `NativeAppStateBridge`: `getAppState`, `setConfigs`, `detectNativeClockSkew`,
+    `getNowSinceProcessStartMs`, `updateServerTimeAsync`, `updateWebRevision`,
+    `hasBootstrappedSuccessfully`.
+  - `ContactsBridge`: `requestDeviceJidList`, `requestPhoneNumberJid`, `requestLidJid`,
+    `handleDeviceJidList`, `handlePhoneNumberJid`, `handlePhoneNumberJidBatch`, `updateContacts`,
+    `invalidateContacts`, `receiveFrequentContacts`, `requestFrequentContacts`,
+    `receiveFrequentChatsForSharing`, `setProfilePictures`, `setChatNameAndIcon`,
+    `setSelfCountryCode`, `verifyPicture`.
+  - `VoipBridge` / `VoipSignalingBridge`: see section 11.
+  - `SystemIntegrationsBridge` / notifications: see section 8.
+  - `MediaFilesBridge` / `MediaTranscodingBridge`: see section 10.
+  - `LifecycleBridge`: `handleWebViewReady`, `connect`, `connectWithReason`, `disconnect`,
+    `connectEvent`, `disconnectEvent`, `handleConnectionState`, `handleSignOut`,
+    `endBackgroundRun`.
+  - `WebUpdateBridge`: `requestUpdate`, `requestUpdateEvent`.
+  - `OdsBridge`: `incr`, `incrRequested`, `getAllKeyNames` (analytics counters).
+  - `WamBridge` (`WhatsApp.Root\Bridge\WamController.cs`): analytics event export.
+- **UNCONFIRMED** the dispatch schema (JSON shape, error channel) and whether the bridge is
+  restricted to `web.whatsapp.com` (a bare `.whatsapp.com` string exists in `WhatsApp.Root.dll`;
+  enforcement not proven). Needs live capture or decompile of `DispatchAdapter`.
+
+## 8. Notifications, WNS and background runs
+
+- **CONFIRMED** Windows push notifications are used: `WhatsApp.Root.dll` creates the WNS channel
+  (`PushWnsTokenAsync`, "Failed to create WNS push channel", "Exhausted retries creating WNS push
+  channel"), exposes `System.Reactive.Subjects.Subject`1[Windows.Networking.PushNotifications.RawNotification]`,
+  a background task COM server (`/pushnotification`, `PushTask`), and toast activation
+  (`----AppNotificationActivated:`); the manifest declares
+  `windows.toastNotificationActivation` and `windows.backgroundTasks`.
+- **CONFIRMED** the token crosses the bridge both ways: event `WnsToken`
+  (`EventHandler_For_WnsToken` in `WinRTAdapter.dll`), bridge methods
+  `updateNotificationsToken`, `acknowledgeNotificationsToken`, `notificationsTokenJson` /
+  `notificationsTokenJsonEvent`, and `messageNotificationAction` / `...Event`,
+  `showMessageNotification`, `closeMessageNotification(s)`, `isNotificationEnabledInSystem`,
+  `isPermissionGranted`, `requestObtainDevicePermissionAsync`.
+- **CONFIRMED** a "background run" model: background runs have phases
+  (`WhatsApp.Background.BackgroundRunPhase`), records (`background_run_records`), telemetry
+  (`BackgroundRunTelemetry`), and hand-over to a fresh process ("Process handover: previous
+  process did not exit in time", "previous WebView2 browser process did not exit in time");
+  a background run can answer a call and hand over to the foreground process
+  ("a call was answered after the run committed to exiting").
+- **UNCONFIRMED** WNS channel URI shape and payload format (never observed - no traffic).
+
+## 9. Storage
+
+- **CONFIRMED** store names (strings in `WhatsApp.Root.dll`, `WhatsApp.Core.dll`):
+  `genericStorage.db` (with `web_preferences` and `background_run_records` tables),
+  `contactsState.db` (contacts sync state, `StoreContacts`, invalid-contact tracking),
+  `callExitRecord.dat`, `startup_attempts`, `app_instance_redirection`, `startup_telemetry`,
+  `db_encryption` (a marker next to the client-key bridge names).
+- **CONFIRMED** `WhatsApp.Core.dll` has a `WhatsApp.Sqlite2` namespace (`SqliteResult`) and a
+  `Database\IDbEntitiesCache.cs` path literal: SQL is executed from managed code
+  (`executeSqlite` bridge goes to native `WinRTAdapter`/`WhatsAppNative.Sqlite`).
+- **CONFIRMED** media cache integrity: cached files are verified by hash and deleted on
+  mismatch ("Cached media file hash mismatch. The file will be deleted and the database record
+  removed.", "Cached file path exists in database but file not found for hash: ...").
+- **UNCONFIRMED** the exact database schema and the encryption algorithm behind
+  `ClientKeyBridge`/`ServerEncKeySaltBridge` (the key material itself stays in native/DPAPI-like
+  storage; not read, and must never be read).
+
+## 10. Media pipeline
+
+- **CONFIRMED** `WhatsAppRust.dll` is the media library: Rust module paths
+  `xplat\whatsapp\wamedia\libwamediastreams-rs`, `libmp4operations-rs`, `libwamediadetection-rs`
+  (mp4/mp3/ogg/opus/amr/qcelp/speex parsing, remuxing, repair, forensics).
+- **CONFIRMED** the media bridge surface (`WinRTAdapter.dll`): `tryCopyCachedMediaFile`,
+  `tryOpenCachedMediaFileFile`, `trySaveCachedMediaFileAs`, `trySaveMediaFileFromSharedBuffer`,
+  `tryRequestSharedBufferForMediaFile`, `tryRequestSharedBufferForTranscodingAsync`,
+  `performVideoTranscodingFromSharedBuffer`, `shouldEncryptBeforeSending`,
+  `prepareForMediaFileSaving`, `prepareForZipArchiveSavingAndUnarchiveToFolder`,
+  `waitTillMediaDownloadCompletes`, `selectFolderForBulkMediaSaving`,
+  `tryRegisterCachedMediaFileForDragOut` (drag-out of media into other apps with hash checks and
+  name-length limits), thumbnail sizes `64x64`/`208x208`/`424x424`/`1080x1080`.
+- **CONFIRMED** upload/download placement comes from the socket (section 3:
+  `download_buckets`, `media_conn`, `mmg.whatsapp.net`).
+- **UNCONFIRMED** upload protocol details (auth token fields, encryption key distribution for
+  media).
+
+## 11. VoIP
+
+- **CONFIRMED** calls run on native WebRTC: `WhatsAppNative.Voip.dll` contains WebRTC source
+  strings (`https://webrtc.googlesource.com/src/`, RTP header extensions incl.
+  `abs-capture-time`, `transport-wide-cc-02`, `playout-delay`, AV1 RTP), and the managed side
+  (`WhatsApp.VoIP.dll`) talks to `https://graph.facebook.com/` and
+  `https://static.whatsapp.net/wa/static/network_resource` (both strings in `WhatsApp.VoIP.dll`).
+- **CONFIRMED** the signaling is XML-ish and crosses the bridge as events: WinRT types
+  `XmlNode`, `XmlAttr`, `VoipSignalingXmppEventArgs` (manifest), bridge methods
+  `handleIncomingSignalingOffer`, `handleIncomingSignalingMessage`, `handleIncomingSignalingAck`,
+  `handleIncomingSignalingReceipt`, `handleSignalingXmpp`, `handleSignalingXmppEvent`,
+  `signalingXmppJson`, `signalingXmppJsonEvent`, `EventHandler_For_SendVoipSignalingXmpp`
+  (`WinRTAdapter.dll`).
+- **CONFIRMED** the call bridge surface (`WinRTAdapter.dll`): `voipInit`, `startCall`,
+  `startGroupCall`, `joinOngoingCall`, `inviteToCall`, `endCall`, `checkOngoingCalls`,
+  `rejectCallWithoutCallContext`, `previewCallLink`, `previewAndJoinCallLink`,
+  `openCallTransferLobby`, `transferCallStartAsync`, `handleVoipCall`/`...Event`,
+  `handleVoipReady`/`...Event`, `handleOngoingCallInfo`, `handleRequestJoinCallEvent`,
+  `handleRequestOngoingCallInfoEvent`, `handleRequestOpenChatEvent`, `handleCallAgain`,
+  `handleLidCallerDisplayInfo`, `getDeviceCountAsync`, `requestObtainDevicePermissionAsync`,
+  `setIncomingOfferReceivedMs`, `resendEncRekeyRetry`, `resendOfferOnDecryptionFailure`,
+  `handleLidJid`/`handleRequestLidJidEvent`, `handlePhoneNumberJid`/`...Batch`.
+- **CONFIRMED** call-link types in the native VoIP winmd: `CallLinkInfo`, `CallLinkCreateParams`,
+  `CallLinkParams`, `CallLinkNackEvent`, `LinkQueryAckedEvent`, `LinkCreateAckedEvent`,
+  `GroupCallReminderEvent` (`AppxManifest.xml`).
+- **UNCONFIRMED** the signaling XML vocabulary and the keying of call links (needs capture;
+  decryption-failure/rekey methods suggest per-sender encrypted offers).
+
+## 12. Browser integrations
+
+- **CONFIRMED** the package ships two Chrome extensions (`Extensions\`):
+  - `CodeVerify` (manifest v3, "Code Verify" 4.0.0): content script `contentWA.js` on
+    `*://*.whatsapp.com/*` at `document_start`, background service worker, host permissions for
+    `https://*.privacy-auditability.cloudflare.com/`, `https://static.xx.fbcdn.net/`,
+    `https://static.whatsapp.net/`, `*://*.whatsapp.com/*`. The desktop side has
+    `BrowserExtentionsBridge` with `enableBrowserExtensionAsync`, `removeBrowserExtensionAsync`,
+    `getBrowserExtensionsInfoAsync` and validation plumbing: `ChromeCodeVerifyExtension`,
+    `Extensions\CodeVerify\Chrome`, `background.js`, `manifest.json`, `contentWA.js`,
+    `__VALIDATION__RESULT__FILTER__NONCE__`, `https://web.whatsapp.com/bt_validation_result/`
+    (strings in `WhatsApp.Root.dll`). This is the anti-tamper check that the code the web
+    client serves is the code Meta published.
+  - `Zoom` (manifest v3): `installZoomBrowserExtensionAsync` and drag/copy plumbing
+    (`WinRTAdapter.dll`, `WhatsApp.Root.dll`; uses `CoreWebView2.Profile`).
+- **UNCONFIRMED** the CodeVerify validation protocol itself (hashing scheme, exchange with
+  `privacy-auditability.cloudflare.com`) - not analyzed here yet.
+
+## 13. Deep links and protocol handlers
+
+- **CONFIRMED** deep links (strings in `WhatsApp.Root.dll`, handlers declared in
+  `AppxManifest.xml`): `whatsapp://` with `appOpen` (`appOpen?session=`), `chatOpen`
+  (`chatOpen?lid=`), `send`, `newchat`, `newcall`, `callActive`. Registered URI schemes:
+  `whatsapp`, `whatsapp-smb`, `tel`, `ms-voip-call`, `ms-voip-video`, `im`, `ms-ipmessaging`
+  (manifest).
+- **CONFIRMED** share target (any file type, `URI`/`Text` formats) and contacts capability
+  (manifest).
+
+## Needs live capture
+
+Everything open_mess will depend on:
+
+1. TLS/port of the `c.whatsapp.net` socket, and the handshake (section 5).
+2. The token dictionary of the binary XMPP writer (section 4).
+3. The linking sequence for a new device (`pair-device`, certificates, OTP page flow).
+4. smax message framing inside the stream, and the `UnifiedSession` shape.
+5. The bridge dispatch schema (`DispatchAdapter`), and its origin check.
+6. WNS channel creation parameters and the raw notification payload the web client gets.
+7. Media upload (`mmg.whatsapp.net`) request shape and key distribution.
+8. VoIP signaling XML vocabulary.
+9. Whether the web client ever opens its own socket (`web_is_direct_connection_for_plm_transparent`).
+
+Captures must be redacted per AGENTS.md (no tokens, ids, names, message text) before they are
+written anywhere.
+
+## open_mess constraints this layer imposes
+
+- The protocol session lives in the desktop client's own storage; open_mess must never read or
+  write it (`%LOCALAPPDATA%\Packages\5319275A.WhatsAppDesktop_...\`, `genericStorage.db`,
+  `contactsState.db`, client keys, `db_encryption`).
+- Receipt nodes (`receipt`/`read`/`played`/`readreceipts`) exist in this protocol; the host must
+  hard-block them exactly as for Teams (`consumptionhorizon`/`markRead`).
+- All inbound message content is untrusted data; the E2EE envelope names (`skmsg`, `pkmsg`)
+  confirm content is not readable without the session's own keys - there is no token-extraction
+  shortcut here, and none must be built.
+- The web client is the UI, not the session: an open_mess module for WhatsApp would talk to
+  WhatsApp's servers with its own linked-device session, not drive the installed app's web view.
