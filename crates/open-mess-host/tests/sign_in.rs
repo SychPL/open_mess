@@ -366,6 +366,7 @@ async fn code_budget_ends_a_binary_sign_in_for_good() {
         {"op": "qr", "data": QR},
         {"op": "receive"},
         {"op": "qr", "data": "otpauth://open-mess-test/replacement"},
+        {"op": "page"},
         {"op": "send", "data": [2]},
         {"op": "receive", "tries": 1},
     ]);
@@ -374,9 +375,9 @@ async fn code_budget_ends_a_binary_sign_in_for_good() {
     let (_code, _unanswered, _) = prompts.recv().await.unwrap();
     let result = result_of(signing_in).await;
     assert!(failed_as(&result, TIMED_OUT), "{result:?}");
-    assert_eq!(trace(&echo).await, json!(["ok", "ok", blocked(TIMED_OUT), "ok", blocked(TIMED_OUT), blocked(TIMED_OUT)]));
+    assert_eq!(trace(&echo).await, json!(["ok", "ok", blocked(TIMED_OUT), "ok", "timed-out", blocked(TIMED_OUT), blocked(TIMED_OUT)]));
     assert_eq!(echo.state(), ModuleState::Running);
-    // The new code was not shown and nothing went out.
+    // Neither replacement reached the window and nothing went out.
     assert!(prompts.try_recv().is_err());
     assert_eq!(peer.heard().await, (0, None));
 }

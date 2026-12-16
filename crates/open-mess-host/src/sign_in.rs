@@ -215,6 +215,20 @@ impl Attempt {
         self.failure
     }
 
+    /// Once the binary attempt has failed, no further interaction can make it succeed.
+    fn before_prompt(&mut self, deadline: &Deadline) -> Result<(), SignInError> {
+        let failure = self.check(deadline);
+        if !self.binary {
+            return Ok(());
+        }
+        match failure {
+            Some(CANCELLED) => Err(SignInError::Cancelled),
+            Some(TIMED_OUT) => Err(SignInError::TimedOut),
+            Some(why) => Err(SignInError::Refused(why.into())),
+            None => Ok(()),
+        }
+    }
+
     fn prompt_error(&mut self, deadline: &Deadline, error: &SignInError) {
         if matches!(error, SignInError::Cancelled) {
             self.failure.get_or_insert(CANCELLED);
@@ -365,6 +379,7 @@ impl Wam<'_> {
         scopes: &[String],
         interactive: bool,
         claims: Option<&str>,
+        attempt: &mut Attempt,
     ) -> Result<String, SignInError> {
         let client_id = allowed(self.identity, self.hosts, scopes)?.client_id.clone();
         let asked = TokenRequest { client_id, scopes: scopes.to_vec(), claims: claims.map(str::to_owned) };
@@ -376,7 +391,16 @@ impl Wam<'_> {
             (Caller::SignIn, None) => match pick {
                 Some(account) if !interactive => account.id.clone(),
                 _ => {
-                    let (account, token) = self.choose(&asked, interactive).await?;
+                    // Listing accounts is silent. Only a failure of the ensuing prompt ends
+                    // the user's attempt. The silent token request below can also fail independently.
+                    let accounts = if interactive {
+                        None
+                    } else {
+                        let (list, id) = (self.calls.accounts, asked.client_id.clone());
+                        Some(blocking(move || list(&id)).await?)
+                    };
+                    let (account, token) =
+                        self.choose(&asked, accounts, attempt).await.inspect_err(|error| attempt.prompt_error(self.deadline, error))?;
                     let id = account.id.clone();
                     *pick = Some(account);
                     if let Some(token) = token {
@@ -407,11 +431,15 @@ impl Wam<'_> {
 
     /// The Windows account of a sign-in: one the user picks in the window from those Windows knows
     /// for the client id, or through the WAM dialog, which gives a token too.
-    async fn choose(&self, asked: &TokenRequest, interactive: bool) -> Result<(WamAccount, Option<String>), SignInError> {
+    async fn choose(
+        &self,
+        asked: &TokenRequest,
+        accounts: Option<Vec<WamAccount>>,
+        attempt: &mut Attempt,
+    ) -> Result<(WamAccount, Option<String>), SignInError> {
         let module = self.module.to_string();
-        if !interactive {
-            let (list, id) = (self.calls.accounts, asked.client_id.clone());
-            let accounts = blocking(move || list(&id)).await?;
+        if let Some(accounts) = accounts {
+            attempt.before_prompt(self.deadline)?;
             let request = SignInRequest::WamPick { module: module.clone(), accounts: accounts.clone() };
             match wait_for_user(self.deadline, self.prompts.ask(request)).await? {
                 SignInReply::Done(Some(id)) => {
@@ -424,11 +452,13 @@ impl Wam<'_> {
                 SignInReply::Cancelled | SignInReply::Window(_) => return Err(SignInError::Cancelled),
             }
         }
+        attempt.before_prompt(self.deadline)?;
         let window = match self.prompts.ask(SignInRequest::WamWindow { module }).await? {
             SignInReply::Window(window) => window,
             SignInReply::Refused(why) => return Err(SignInError::Refused(why)),
             _ => return Err(SignInError::Cancelled),
         };
+        attempt.before_prompt(self.deadline)?;
         let (dialog, asked) = (self.calls.interactive, asked.clone());
         // The dialog has the sign-in budget too: WAM cancels one left open past it, and the wait
         // here ends then too, whatever WAM does.
@@ -485,9 +515,10 @@ impl HostState {
         self.attempt.code = Some(CodeShown { answer, until, ended });
     }
 
-    fn leave_code(&mut self) {
-        self.attempt.check(&self.deadline);
+    fn leave_code(&mut self) -> Result<(), SignInError> {
+        self.attempt.before_prompt(&self.deadline)?;
         self.attempt.code_done(&self.deadline);
+        Ok(())
     }
 
     /// Why the module should stop polling for its codes: the user cancelled (or the sign-in
@@ -563,7 +594,7 @@ impl Host for HostState {
     }
 
     async fn open_page(&mut self, url: String, redirect_prefix: String) -> Result<String, SignInError> {
-        self.leave_code();
+        self.leave_code()?;
         let result = self.page(url, redirect_prefix).await;
         if let Err(error) = &result {
             self.attempt.prompt_error(&self.deadline, error);
@@ -578,13 +609,8 @@ impl Host for HostState {
         claims: Option<String>,
         account: Option<String>,
     ) -> Result<String, SignInError> {
-        self.leave_code();
-        let result = self.windows_token(scopes, interactive, claims, account).await;
-        // A pick followed by a failed silent token request can still open the dialog.
-        if interactive && let Err(error) = &result {
-            self.attempt.prompt_error(&self.deadline, error);
-        }
-        result
+        self.leave_code()?;
+        self.windows_token(scopes, interactive, claims, account).await
     }
 }
 
@@ -645,14 +671,8 @@ impl HostState {
             store: &*store,
             calls: WINDOWS,
         };
-        let token = wam.token(&windows_accounts, &caller, account.as_deref(), &mut pick, &scopes, interactive, claims.as_deref()).await;
-        if caller == Caller::SignIn
-            && !interactive
-            && pick.is_none()
-            && let Err(error) = &token
-        {
-            self.attempt.prompt_error(&self.deadline, error);
-        }
+        let token =
+            wam.token(&windows_accounts, &caller, account.as_deref(), &mut pick, &scopes, interactive, claims.as_deref(), &mut self.attempt).await;
         self.pick = pick;
         token
     }
@@ -762,7 +782,7 @@ mod tests {
 
         async fn named(&self, caller: &Caller, named: Option<&str>, pick: &mut Option<WamAccount>, interactive: bool) -> Result<String, SignInError> {
             let windows_accounts = self.storage.secret_accounts(WAM_ACCOUNT).unwrap();
-            self.wam(FAKE).token(&windows_accounts, caller, named, pick, &scopes(), interactive, None).await
+            self.wam(FAKE).token(&windows_accounts, caller, named, pick, &scopes(), interactive, None, &mut Attempt::default()).await
         }
     }
 
@@ -781,13 +801,19 @@ mod tests {
         // A scope the user did not approve never reaches Windows, nor does a module without a
         // WAM identity.
         for scopes in [vec!["https://graph.example.com/.default".to_string()], vec![SCOPE.into(), "openid".into()], Vec::new()] {
-            assert!(refused(t.wam(no_wam).token(&[], &Caller::SignIn, None, &mut pick, &scopes, false, None).await).contains("scope"));
+            assert!(
+                refused(t.wam(no_wam).token(&[], &Caller::SignIn, None, &mut pick, &scopes, false, None, &mut Attempt::default()).await)
+                    .contains("scope")
+            );
         }
         t.identity.scopes.clear();
-        assert!(t.wam(no_wam).token(&[], &Caller::SignIn, None, &mut pick, &scopes(), false, None).await.is_err());
+        assert!(t.wam(no_wam).token(&[], &Caller::SignIn, None, &mut pick, &scopes(), false, None, &mut Attempt::default()).await.is_err());
         let mut wam = t.wam(no_wam);
         wam.identity = None;
-        assert!(refused(wam.token(&[], &Caller::SignIn, None, &mut pick, &scopes(), false, None).await).contains("no Windows account identity"));
+        assert!(
+            refused(wam.token(&[], &Caller::SignIn, None, &mut pick, &scopes(), false, None, &mut Attempt::default()).await)
+                .contains("no Windows account identity")
+        );
         // The client id is always the manifest's: the module has no way to name another.
         let t = setup();
         assert_eq!(t.token(&Caller::SignIn, &mut pick, false).await.unwrap(), format!("token {CLIENT} {SCOPE} w1"));
@@ -824,9 +850,11 @@ mod tests {
         t.identity.scopes.push("https://*.sharepoint.com/.default".into());
         let site = vec!["https://contoso-my.sharepoint.com/.default".to_string()];
         // A pattern's audience must be on the host list too.
-        assert!(refused(t.wam(FAKE).token(&[], &Caller::SignIn, None, &mut pick, &site, false, None).await).contains("scope"));
+        assert!(
+            refused(t.wam(FAKE).token(&[], &Caller::SignIn, None, &mut pick, &site, false, None, &mut Attempt::default()).await).contains("scope")
+        );
         t.hosts = HostList::parse(&["*.sharepoint.com".to_string()]).unwrap();
-        assert!(t.wam(FAKE).token(&[], &Caller::SignIn, None, &mut pick, &site, false, None).await.is_ok());
+        assert!(t.wam(FAKE).token(&[], &Caller::SignIn, None, &mut pick, &site, false, None, &mut Attempt::default()).await.is_ok());
     }
 
     #[tokio::test]
@@ -892,7 +920,11 @@ mod tests {
         remember(&*t.store, &mut t.storage, "m", "acct", &account("w2")).unwrap();
         // A CAE challenge: the claims the 401 named go with the silent request for the account.
         let claims = r#"{"access_token":{"nbf":{"essential":true,"value":"1"}}}"#;
-        let token = t.wam(FAKE).token(&[], &Caller::Account("acct".into()), None, &mut None, &scopes(), false, Some(claims)).await.unwrap();
+        let token = t
+            .wam(FAKE)
+            .token(&[], &Caller::Account("acct".into()), None, &mut None, &scopes(), false, Some(claims), &mut Attempt::default())
+            .await
+            .unwrap();
         assert_eq!(token, format!("token {CLIENT} {SCOPE} w2 claims {claims}"));
     }
 
@@ -915,9 +947,21 @@ mod tests {
             ..FAKE
         };
         let mut pick = None;
-        let result = t.wam(slow).token(&[], &Caller::SignIn, None, &mut pick, &scopes(), true, None).await;
+        let result = t.wam(slow).token(&[], &Caller::SignIn, None, &mut pick, &scopes(), true, None, &mut Attempt::default()).await;
         assert!(matches!(result, Err(SignInError::TimedOut)), "{result:?}");
         assert_eq!(pick, None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_windows_account_list_does_not_count_as_a_refused_prompt() {
+        let mut t = setup();
+        let mut attempt = Attempt::default();
+        let failed = WamCalls { accounts: |_| Err(SignInError::Refused("list failed".into())), ..FAKE };
+        let result = t.wam(failed).token(&[], &Caller::SignIn, None, &mut None, &scopes(), false, None, &mut attempt).await;
+        assert_eq!(refused(result), "list failed");
+        assert!(t.asked.try_recv().is_err());
+        attempt.binary = true;
+        assert!(attempt.before_prompt(&t.deadline).is_ok());
     }
 
     #[tokio::test]
@@ -929,7 +973,11 @@ mod tests {
             reply.send(SignInReply::Cancelled).unwrap();
         });
         let mut pick = None;
-        assert!(matches!(t.token(&Caller::SignIn, &mut pick, false).await, Err(SignInError::Cancelled)));
+        let mut attempt = Attempt::default();
+        let result = t.wam(FAKE).token(&[], &Caller::SignIn, None, &mut pick, &scopes(), false, None, &mut attempt).await;
+        assert!(matches!(result, Err(SignInError::Cancelled)));
         assert_eq!(pick, None);
+        attempt.binary = true;
+        assert!(matches!(attempt.before_prompt(&t.deadline), Err(SignInError::Cancelled)));
     }
 }
