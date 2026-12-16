@@ -4,7 +4,7 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -21,6 +21,10 @@ use crate::{Error, approval};
 const LABEL: &str = "main";
 /// The tray icon's id.
 const TRAY: &str = "open_mess";
+/// The number of the next window built: each has its own, so a sign-in asked for by a window
+/// closed meanwhile is told from one of the window open now, though both have the same label
+/// (spec 2026-12-16-binary-websocket, 11).
+static NEXT_WINDOW: AtomicU64 = AtomicU64::new(1);
 
 pub(super) fn run(runtime: &Runtime, state: UiState, opener: Opener, quit: impl Future<Output = ()> + Send + 'static) -> Result<(), Error> {
     // Commands and Tauri's own tasks run on the daemon's runtime.
@@ -139,9 +143,8 @@ pub(super) fn run(runtime: &Runtime, state: UiState, opener: Opener, quit: impl 
         RunEvent::Ready => ui_ready.store(true, Ordering::SeqCst),
         // The last window closing asks to exit; only `Zakończ` and `quit` end the loop.
         RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
-        // Nobody can answer what the closed window showed.
-        RunEvent::WindowEvent { label, event: WindowEvent::Destroyed, .. } if label == LABEL => sign_ins.window_closed(),
-        // The user closed a sign-in page: that sign-in is cancelled, if it still waits.
+        // The user closed a sign-in page: that sign-in is cancelled, if it still waits. (The
+        // configuration window has a handler of its own: `open_window`.)
         RunEvent::WindowEvent { label, event: WindowEvent::Destroyed, .. } => {
             if let Some(page) = sign_in_page::page_of(&label) {
                 sign_ins.page_closed(page);
@@ -270,8 +273,13 @@ mod ipc {
     }
 
     #[tauri::command(rename_all = "snake_case")]
-    pub async fn sign_in_start(state: State<'_, UiState>, module: String, account: Option<String>) -> Result<AccountDto, String> {
-        commands::sign_in_start(&state, &module, account.as_deref()).await
+    pub async fn sign_in_start(
+        state: State<'_, UiState>,
+        module: String,
+        account: Option<String>,
+        window_generation: String,
+    ) -> Result<AccountDto, String> {
+        commands::sign_in_start_in_window(&state, &window_generation, &module, account.as_deref()).await
     }
 
     #[tauri::command(rename_all = "snake_case")]
@@ -551,19 +559,34 @@ fn open_window<R: tauri::Runtime>(app: &AppHandle<R>, profile: &Path, waiting: b
         }
         return Ok(());
     }
+    let generation = NEXT_WINDOW.fetch_add(1, Ordering::SeqCst);
     let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html".into()))
         .title(title(lang))
         .inner_size(960.0, 680.0)
         .min_inner_size(640.0, 420.0)
         .data_directory(profile.to_path_buf())
+        .initialization_script(generation_script(generation))
         .on_navigation(own_page)
         .build()
         .map_err(|err| format!("the window did not open: {err}"))?;
-    // The WAM dialog of a sign-in opens over this window.
-    if let (Some(state), Ok(hwnd)) = (app.try_state::<UiState>(), window.hwnd()) {
-        state.sign_ins.window_opened(hwnd.0 as isize);
+    if let Some(state) = app.try_state::<UiState>() {
+        // The WAM dialog of a sign-in opens over this window.
+        state.sign_ins.window_opened(generation, window.hwnd().ok().map(|hwnd| hwnd.0 as isize));
+        // Nobody can answer what the closed window showed. The handler is this window's own: the
+        // event of a window closed earlier never closes the one opened since.
+        let sign_ins = state.sign_ins.clone();
+        window.on_window_event(move |event| {
+            if let WindowEvent::Destroyed = event {
+                sign_ins.window_closed(generation);
+            }
+        });
     }
     Ok(())
+}
+
+/// Tells the page its window's number, which it sends back when it starts a sign-in (app.js).
+fn generation_script(generation: u64) -> String {
+    format!("window.__OPEN_MESS_WINDOW__ = \"{generation}\";")
 }
 
 /// The embedded pages only: the window never goes to a remote address.
@@ -631,6 +654,19 @@ mod tests {
         open_window(app.handle(), profile.path(), false).unwrap();
         relabel(app.handle(), Lang::En);
         assert_eq!(app.webview_windows().len(), 1);
+    }
+
+    #[test]
+    fn every_window_has_its_own_number() {
+        // A decimal string, as `SignIns::begin_in_window` reads it and app.js sends it.
+        assert_eq!(generation_script(7), "window.__OPEN_MESS_WINDOW__ = \"7\";");
+        assert!(include_str!("../../ui/app.js").contains("window_generation: window.__OPEN_MESS_WINDOW__"));
+        let app = tauri::test::mock_app();
+        let profile = tempfile::tempdir().unwrap();
+        // A window built with the script takes a number (other tests' windows take theirs too).
+        let before = NEXT_WINDOW.load(Ordering::SeqCst);
+        open_window(app.handle(), profile.path(), false).unwrap();
+        assert!(NEXT_WINDOW.load(Ordering::SeqCst) > before);
     }
 
     #[test]

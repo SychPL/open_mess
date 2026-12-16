@@ -112,7 +112,8 @@ async function signIn(module, account) {
   signingIn = module;
   renderAccounts().catch(showError);
   try {
-    await call("sign_in_start", { module, account: account || null });
+    // With the number the daemon gave this window, so a request of a window closed meanwhile starts nothing.
+    await call("sign_in_start", { module, account: account || null, window_generation: window.__OPEN_MESS_WINDOW__ });
   } finally {
     signingIn = null;
     await renderAccounts();

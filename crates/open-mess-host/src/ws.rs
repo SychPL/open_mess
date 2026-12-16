@@ -1,11 +1,12 @@
 //! Module WebSockets (spec 8.3). The core holds the connections; each incoming text frame and the
-//! close reach the module through its `events` export, one short call each.
+//! close reach the module through its `events` export. Binary streams are polled by the guest.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use hyper_util::client::proxy::matcher::Matcher;
 use rustls_platform_verifier::BuilderVerifierExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -173,9 +174,25 @@ async fn serve(conn: u32, mut ws: Stream, mut outgoing: mpsc::Receiver<String>, 
     events.send(GuestEvent::WsClosed { conn, reason }).await.ok();
 }
 
-struct Socket {
-    outgoing: mpsc::Sender<String>,
-    _task: Task,
+enum Socket {
+    Text { outgoing: mpsc::Sender<String>, _task: Task },
+    Binary { stream: Box<Stream>, sign_in: bool },
+}
+
+const FAILED: &str = "WebSocket operation failed";
+const CLOSED: &str = "the WebSocket is closed";
+const WRONG_MODE: &str = "wrong WebSocket mode";
+
+fn binary_error(error: tungstenite::Error) -> HttpError {
+    use tungstenite::Error;
+    match error {
+        Error::Capacity(_) => HttpError::TooLarge,
+        Error::AlreadyClosed | Error::ConnectionClosed | Error::Protocol(tungstenite::error::ProtocolError::ResetWithoutClosingHandshake) => {
+            network(CLOSED)
+        }
+        Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => network(CLOSED),
+        _ => network(FAILED),
+    }
 }
 
 /// One module instance's open WebSockets; dropping it closes them.
@@ -186,6 +203,23 @@ pub(crate) struct Sockets {
 }
 
 impl Sockets {
+    fn check_capacity(&self) -> Result<(), HttpError> {
+        if self.open.len() >= limits::MAX_SOCKETS {
+            return Err(blocked(format!("at most {} open WebSockets", limits::MAX_SOCKETS)));
+        }
+        Ok(())
+    }
+
+    fn next_handle(&mut self) -> u32 {
+        // At most MAX_SOCKETS live handles, even across a wrap.
+        loop {
+            self.last = self.last.wrapping_add(1).max(1);
+            if !self.open.contains_key(&self.last) {
+                return self.last;
+            }
+        }
+    }
+
     pub(crate) async fn open(
         &mut self,
         net: &Net,
@@ -194,15 +228,12 @@ impl Sockets {
         headers: &[(String, String)],
         events: &mpsc::Sender<GuestEvent>,
     ) -> Result<u32, HttpError> {
-        if self.open.len() >= limits::MAX_SOCKETS {
-            return Err(blocked(format!("at most {} open WebSockets", limits::MAX_SOCKETS)));
-        }
+        self.check_capacity()?;
         let ws = connect(net, hosts, url, headers).await?;
-        self.last = self.last.wrapping_add(1);
-        let conn = self.last;
+        let conn = self.next_handle();
         let (outgoing, queue) = mpsc::channel(SEND_QUEUE);
         let task = Task(tokio::spawn(serve(conn, ws, queue, events.clone())));
-        self.open.insert(conn, Socket { outgoing, _task: task });
+        self.open.insert(conn, Socket::Text { outgoing, _task: task });
         Ok(conn)
     }
 
@@ -211,7 +242,87 @@ impl Sockets {
             return Err(HttpError::TooLarge);
         }
         let socket = self.open.get(&conn).ok_or_else(|| network("no such WebSocket"))?;
-        socket.outgoing.send(text).await.map_err(|_| network("the WebSocket is closed"))
+        let Socket::Text { outgoing, .. } = socket else { return Err(blocked(WRONG_MODE)) };
+        outgoing.send(text).await.map_err(|_| network(CLOSED))
+    }
+
+    pub(crate) async fn open_binary(
+        &mut self,
+        net: &Net,
+        hosts: &HostList,
+        url: &str,
+        headers: &[(String, String)],
+        sign_in: bool,
+    ) -> Result<u32, HttpError> {
+        self.check_capacity()?;
+        let stream = connect(net, hosts, url, headers).await.map_err(|error| match error {
+            HttpError::Network(_) => network(FAILED),
+            other => other,
+        })?;
+        Ok(self.insert_binary(stream, sign_in))
+    }
+
+    fn insert_binary(&mut self, stream: Stream, sign_in: bool) -> u32 {
+        let conn = self.next_handle();
+        self.open.insert(conn, Socket::Binary { stream: Box::new(stream), sign_in });
+        conn
+    }
+
+    fn binary(&mut self, conn: u32, sign_in: bool) -> Result<&mut Stream, HttpError> {
+        match self.open.get_mut(&conn) {
+            Some(Socket::Binary { sign_in: false, .. }) if sign_in => Err(blocked("WebSocket outside this sign-in")),
+            Some(Socket::Binary { stream, .. }) => Ok(stream),
+            Some(Socket::Text { .. }) => Err(blocked(WRONG_MODE)),
+            None => Err(network("no such WebSocket")),
+        }
+    }
+
+    pub(crate) async fn send_binary(&mut self, conn: u32, sign_in: bool, data: Vec<u8>) -> Result<(), HttpError> {
+        let stream = self.binary(conn, sign_in)?;
+        if data.len() > limits::MAX_WS_MESSAGE {
+            return Err(HttpError::TooLarge);
+        }
+        if let Err(error) = stream.send(Message::binary(data)).await {
+            self.close(conn);
+            return Err(binary_error(error));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn receive_binary(&mut self, conn: u32, sign_in: bool, wait_ms: u32) -> Result<Option<Vec<u8>>, HttpError> {
+        let next = self.binary(conn, sign_in)?.next();
+        let frame = if wait_ms == 0 {
+            next.now_or_never()
+        } else {
+            tokio::time::timeout(Duration::from_millis(u64::from(wait_ms.min(100))), next).await.ok()
+        };
+        let Some(frame) = frame else { return Ok(None) };
+        let failure = match frame {
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => return Ok(None),
+            Some(Ok(Message::Binary(data))) => return Ok(Some(data.to_vec())),
+            None | Some(Ok(Message::Close(_))) => network(CLOSED),
+            Some(Ok(_)) => network("expected a binary message"),
+            Some(Err(error)) => binary_error(error),
+        };
+        self.close(conn);
+        Err(failure)
+    }
+
+    pub(crate) fn guest_close(&mut self, conn: u32, sign_in: bool) {
+        if sign_in && matches!(self.open.get(&conn), Some(Socket::Binary { sign_in: false, .. })) {
+            return;
+        }
+        self.close(conn);
+    }
+
+    pub(crate) fn discard_write(&mut self, conn: u32, sign_in: bool) {
+        if self.binary(conn, sign_in).is_ok() {
+            self.close(conn);
+        }
+    }
+
+    pub(crate) fn finish_sign_in(&mut self) {
+        self.open.retain(|_, socket| !matches!(socket, Socket::Binary { sign_in: true, .. }));
     }
 
     /// Drops a connection: one the module closes, or one the server has closed.
@@ -224,6 +335,40 @@ impl Sockets {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn wrapped_handles_skip_live_connections() {
+        let mut sockets = Sockets { last: u32::MAX, ..Default::default() };
+        assert_eq!(sockets.next_handle(), 1);
+        assert_eq!(sockets.next_handle(), 2);
+    }
+
+    #[tokio::test]
+    async fn binary_poll_preserves_bytes_and_never_exposes_peer_text() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            assert_eq!(socket.next().await.unwrap().unwrap(), Message::binary(vec![255, 0]));
+            socket.send(Message::binary(Vec::new())).await.unwrap();
+            socket.send(Message::text("untrusted")).await.unwrap();
+        });
+        let url = format!("ws://localhost:{}/", addr.port());
+        let (stream, _) = tokio_tungstenite::client_async(url, MaybeTlsStream::Plain(TcpStream::connect(addr).await.unwrap())).await.unwrap();
+        let mut sockets = Sockets::default();
+        let id = sockets.insert_binary(stream, false);
+        sockets.last = u32::MAX;
+        assert_ne!(sockets.next_handle(), id);
+        assert_eq!(sockets.receive_binary(id, true, 0).await, Err(blocked("WebSocket outside this sign-in")));
+        sockets.guest_close(id, true);
+        assert_eq!(sockets.receive_binary(id, false, 0).await.unwrap(), None);
+        sockets.send_binary(id, false, vec![255, 0]).await.unwrap();
+        peer.await.unwrap();
+        assert_eq!(sockets.receive_binary(id, false, 100).await.unwrap(), Some(Vec::new()));
+        assert_eq!(sockets.receive_binary(id, false, 100).await, Err(network("expected a binary message")));
+        assert_eq!(sockets.receive_binary(id, false, 0).await, Err(network("no such WebSocket")));
+    }
 
     /// A proxy that answers one CONNECT with `answer`, reports the request head and then relays
     /// bytes to `upstream`.

@@ -12,6 +12,8 @@
 //! account gets its tokens silently with it.
 
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use keyring_core::api::CredentialStore;
@@ -22,6 +24,8 @@ use crate::bindings::open_mess::module::sign_in::{Host, SignInError};
 use crate::bindings::open_mess::module::types;
 use crate::error::HostError;
 use crate::hosts::{self, HostList};
+use crate::limits;
+use crate::net::{HttpError, blocked};
 use crate::runtime::{HostState, WamIdentity};
 use crate::storage::Storage;
 use crate::wam::{self, TokenRequest, WamAccount};
@@ -85,31 +89,32 @@ pub enum SignInReply {
     Window(isize),
 }
 
-/// A request and where its answer goes.
-pub type Prompt = (SignInRequest, oneshot::Sender<SignInReply>);
+/// A request, where its answer goes and the identity of the originating window attempt.
+pub type Prompt = (SignInRequest, oneshot::Sender<SignInReply>, Option<Arc<AtomicBool>>);
 
 /// Where a module's sign-in prompts go: the daemon's side of the configuration window.
 #[derive(Clone)]
 pub struct SignInPrompts {
     sender: mpsc::Sender<Prompt>,
     budget: Duration,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl SignInPrompts {
     pub fn new(sender: mpsc::Sender<Prompt>) -> SignInPrompts {
-        SignInPrompts { sender, budget: SIGN_IN_BUDGET }
+        SignInPrompts { sender, budget: SIGN_IN_BUDGET, cancel: None }
     }
 
     /// Prompts with a shorter budget, for tests.
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_budget(sender: mpsc::Sender<Prompt>, budget: Duration) -> SignInPrompts {
-        SignInPrompts { sender, budget }
+        SignInPrompts { sender, budget, cancel: None }
     }
 
     /// Shows a prompt the user only acts on (a code): the answer comes only when they cancel it.
     fn show(&self, request: SignInRequest) -> Option<oneshot::Receiver<SignInReply>> {
         let (reply, answer) = oneshot::channel();
-        match self.sender.try_send((request, reply)) {
+        match self.sender.try_send((request, reply, self.cancel.clone())) {
             Ok(()) => Some(answer),
             Err(_) => {
                 tracing::debug!("sign-in prompt not shown: {UNAVAILABLE}");
@@ -121,7 +126,7 @@ impl SignInPrompts {
     /// Asks the user and waits for the answer, at most the budget.
     async fn ask(&self, request: SignInRequest) -> Result<SignInReply, SignInError> {
         let (reply, answer) = oneshot::channel();
-        self.sender.send((request, reply)).await.map_err(|_| SignInError::Refused(UNAVAILABLE.to_string()))?;
+        self.sender.send((request, reply, self.cancel.clone())).await.map_err(|_| SignInError::Refused(UNAVAILABLE.to_string()))?;
         match tokio::time::timeout(self.budget, answer).await {
             Err(_) => Err(SignInError::TimedOut),
             // The daemon dropped the request: it stopped, or the window went away.
@@ -134,7 +139,7 @@ impl SignInPrompts {
 /// Device or QR codes shown in a `sign-in` call, which the module polls for (with `http.fetch`)
 /// while the user uses them elsewhere: the call's clock stops meanwhile, up to one budget for all
 /// of them. Kept for the rest of the call.
-pub(crate) struct CodeShown {
+struct CodeShown {
     /// The answer to the code on screen, answered (or dropped) once the user cancels or the
     /// sign-in ends; None while the clock runs.
     answer: Option<oneshot::Receiver<SignInReply>>,
@@ -147,6 +152,106 @@ pub(crate) struct CodeShown {
 /// After a code's budget, a module that still polls (fetch is refused by then) has this long
 /// before the call is stopped.
 const CODE_GRACE: Duration = Duration::from_secs(60);
+
+const CANCELLED: &str = "sign-in cancelled";
+const TIMED_OUT: &str = "sign-in timed out";
+const QR_TOO_LARGE: &str = "QR code does not fit";
+
+impl CodeShown {
+    fn cancelled(&mut self) -> bool {
+        self.answer.as_mut().is_some_and(|answer| !matches!(answer.try_recv(), Err(oneshot::error::TryRecvError::Empty)))
+    }
+}
+
+/// One export may change prompt kinds, or first select binary I/O after a prompt failed.
+/// Remember failures from the start, but only enforce them on binary flows.
+#[derive(Default)]
+pub(crate) struct Attempt {
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
+    code: Option<CodeShown>,
+    binary: bool,
+    failure: Option<&'static str>,
+}
+
+impl Attempt {
+    fn code_done(&mut self, deadline: &Deadline) {
+        if let Some(shown) = &mut self.code
+            && shown.answer.take().is_some()
+        {
+            deadline.resume();
+        }
+    }
+
+    fn code_abandoned(&mut self, deadline: &Deadline) -> Option<&'static str> {
+        let shown = self.code.as_mut()?;
+        if shown.ended.is_some() {
+            return shown.ended;
+        }
+        let why = if shown.cancelled() {
+            CANCELLED
+        } else if shown.answer.is_some() && Instant::now() >= shown.until {
+            TIMED_OUT
+        } else {
+            return None;
+        };
+        shown.ended = Some(why);
+        self.code_done(deadline);
+        self.failure.get_or_insert(why);
+        Some(why)
+    }
+
+    fn check(&mut self, deadline: &Deadline) -> Option<&'static str> {
+        if self.failure.is_none() {
+            if self.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst)) || self.code.as_mut().is_some_and(CodeShown::cancelled) {
+                self.failure = Some(CANCELLED);
+            } else if self.code.as_ref().is_some_and(|shown| Instant::now() >= shown.until) {
+                // A page or WAM may have replaced the QR and taken its receiver.
+                self.failure = Some(TIMED_OUT);
+            }
+        }
+        if self.binary && self.failure.is_some() {
+            self.code_done(deadline);
+        }
+        self.failure
+    }
+
+    fn prompt_error(&mut self, deadline: &Deadline, error: &SignInError) {
+        if matches!(error, SignInError::Cancelled) {
+            self.failure.get_or_insert(CANCELLED);
+        }
+        self.check(deadline);
+        self.failure.get_or_insert(if matches!(error, SignInError::TimedOut) { TIMED_OUT } else { UNAVAILABLE });
+    }
+
+    /// Keep a single operation in flight while checking for cancellation. A paused
+    /// deadline still bounds the whole operation, including DNS and the handshake.
+    pub(crate) async fn binary_io<T>(
+        &mut self,
+        deadline: &Deadline,
+        limit: Duration,
+        operation: impl Future<Output = Result<T, HttpError>>,
+    ) -> Result<T, HttpError> {
+        self.binary = true;
+        if let Some(why) = self.check(deadline) {
+            return Err(blocked(why));
+        }
+        let budget = deadline.remaining().unwrap_or_default().saturating_sub(limits::FETCH_MARGIN).min(limit);
+        if budget.is_zero() {
+            return Err(HttpError::Timeout);
+        }
+        let operation = tokio::time::timeout(budget, operation);
+        tokio::pin!(operation);
+        loop {
+            let result = tokio::time::timeout(Duration::from_millis(100), &mut operation).await;
+            if let Some(why) = self.check(deadline) {
+                return Err(blocked(why));
+            }
+            if let Ok(result) = result {
+                return result.unwrap_or(Err(HttpError::Timeout));
+            }
+        }
+    }
+}
 
 /// Runs a sign-in step that waits for the user, with the call deadline paused meanwhile.
 pub(crate) async fn wait_for_user<T>(deadline: &Deadline, step: impl Future<Output = T>) -> T {
@@ -342,66 +447,68 @@ fn remember(store: &CredentialStore, storage: &mut Storage, module: &str, accoun
 
 impl HostState {
     /// The module's prompts; none while the manifest is read at load (the module has no name).
-    fn prompts(&self) -> Result<&SignInPrompts, SignInError> {
+    fn prompts(&self) -> Result<SignInPrompts, SignInError> {
         if self.env.name.is_empty() {
             return Err(SignInError::Refused(UNAVAILABLE.to_string()));
         }
-        Ok(&self.env.sign_in)
+        Ok(SignInPrompts { cancel: self.attempt.cancel.clone(), ..self.env.sign_in.clone() })
     }
 
     /// Shows a device or QR code. In a sign-in the clock stops until the user cancels it, the
     /// budget runs out or the module moves on (spec 8.3, R4).
     fn show_code(&mut self, request: SignInRequest) {
+        if self.attempt.check(&self.deadline).is_some() && self.attempt.binary {
+            return;
+        }
         // The budget is the code wait's, not each code's: a module that shows code after code gets
         // no more time, and none at all once the user cancelled.
         let now = Instant::now();
         let ended = self.code_abandoned();
-        self.code_done();
-        let Ok(prompts) = self.prompts() else { return };
-        let until = match &self.code_shown {
+        self.attempt.code_done(&self.deadline);
+        let Ok(prompts) = self.prompts() else {
+            self.attempt.failure.get_or_insert(UNAVAILABLE);
+            return;
+        };
+        let until = match &self.attempt.code {
             _ if ended.is_some() => now,
             Some(shown) => shown.until,
             None => now + prompts.budget,
         };
-        let answer = prompts.show(request).filter(|_| self.caller == Caller::SignIn && until > now);
+        let answer = prompts.show(request);
+        if answer.is_none() {
+            self.attempt.failure.get_or_insert(UNAVAILABLE);
+        }
+        let answer = answer.filter(|_| self.caller == Caller::SignIn && until > now);
         if answer.is_some() {
             self.deadline.pause_until(until + CODE_GRACE);
         }
-        self.code_shown = Some(CodeShown { answer, until, ended });
+        self.attempt.code = Some(CodeShown { answer, until, ended });
     }
 
-    /// The module moved on from a code on screen: the clock runs again.
-    fn code_done(&mut self) {
-        if let Some(shown) = &mut self.code_shown
-            && shown.answer.take().is_some()
-        {
-            self.deadline.resume();
-        }
+    fn leave_code(&mut self) {
+        self.attempt.check(&self.deadline);
+        self.attempt.code_done(&self.deadline);
     }
 
     /// Why the module should stop polling for its codes: the user cancelled (or the sign-in
     /// ended), or the budget ran out. The clock runs again from then on, and the answer stays for
     /// the rest of the call.
     pub(crate) fn code_abandoned(&mut self) -> Option<&'static str> {
-        let shown = self.code_shown.as_mut()?;
-        if shown.ended.is_some() {
-            return shown.ended;
-        }
-        let answer = shown.answer.as_mut()?;
-        let why = match answer.try_recv() {
-            Err(oneshot::error::TryRecvError::Empty) if Instant::now() < shown.until => return None,
-            Err(oneshot::error::TryRecvError::Empty) => "sign-in timed out",
-            _ => "sign-in cancelled",
-        };
-        shown.ended = Some(why);
-        self.code_done();
-        Some(why)
+        if self.attempt.binary { self.attempt.check(&self.deadline) } else { self.attempt.code_abandoned(&self.deadline) }
     }
 
     /// Ends a `sign-in` call: the Windows account picked in it becomes the secret of the account
     /// it signed in. A sign-in whose pick cannot be kept fails, since later calls could not get
     /// tokens.
     pub(crate) fn signed_in(&mut self, result: Result<types::AccountInfo, types::ModuleError>) -> Result<types::AccountInfo, types::ModuleError> {
+        let mut attempt = std::mem::take(&mut self.attempt);
+        if attempt.binary
+            && let Some(why) = attempt.check(&self.deadline)
+        {
+            self.pick = None;
+            return Err(types::ModuleError::Platform(why.to_string()));
+        }
+        attempt.code_done(&self.deadline);
         let (Ok(info), Some(picked)) = (&result, self.pick.take()) else { return result };
         let keep = |state: &mut HostState| {
             let store = state.secret_store()?;
@@ -419,6 +526,8 @@ impl HostState {
 impl Host for HostState {
     async fn show_device_code(&mut self, code: String, verification_url: String) {
         if too_long(&[&code, &verification_url]) {
+            self.attempt.check(&self.deadline);
+            self.attempt.failure.get_or_insert(UNAVAILABLE);
             tracing::warn!(module = %self.env.name, "device code not shown: over {MAX_PROMPT_TEXT} bytes");
             return;
         }
@@ -426,9 +535,17 @@ impl Host for HostState {
     }
 
     async fn show_qr(&mut self, data: String) {
+        if self.attempt.check(&self.deadline).is_some() && self.attempt.binary {
+            return;
+        }
         if too_long(&[&data]) {
+            self.attempt.failure.get_or_insert(QR_TOO_LARGE);
             tracing::warn!(module = %self.env.name, "QR code not shown: over {MAX_PROMPT_TEXT} bytes");
             return;
+        }
+        if qrcode::QrCode::new(data.as_bytes()).is_err() {
+            self.attempt.check(&self.deadline);
+            self.attempt.failure.get_or_insert(QR_TOO_LARGE);
         }
         self.show_code(SignInRequest::Qr { module: self.env.name.clone(), data });
     }
@@ -446,7 +563,33 @@ impl Host for HostState {
     }
 
     async fn open_page(&mut self, url: String, redirect_prefix: String) -> Result<String, SignInError> {
-        self.code_done();
+        self.leave_code();
+        let result = self.page(url, redirect_prefix).await;
+        if let Err(error) = &result {
+            self.attempt.prompt_error(&self.deadline, error);
+        }
+        result
+    }
+
+    async fn wam_token(
+        &mut self,
+        scopes: Vec<String>,
+        interactive: bool,
+        claims: Option<String>,
+        account: Option<String>,
+    ) -> Result<String, SignInError> {
+        self.leave_code();
+        let result = self.windows_token(scopes, interactive, claims, account).await;
+        // A pick followed by a failed silent token request can still open the dialog.
+        if interactive && let Err(error) = &result {
+            self.attempt.prompt_error(&self.deadline, error);
+        }
+        result
+    }
+}
+
+impl HostState {
+    async fn page(&mut self, url: String, redirect_prefix: String) -> Result<String, SignInError> {
         if too_long(&[&url, &redirect_prefix]) {
             return Err(SignInError::Refused(format!("the URL is over {MAX_PROMPT_TEXT} bytes")));
         }
@@ -462,14 +605,13 @@ impl Host for HostState {
     /// A token from Windows for the manifest's identity; `interactive` opens the WAM dialog,
     /// which only a sign-in from the window may do. A silent request that needs the dialog fails
     /// with `refused("interaction required")`.
-    async fn wam_token(
+    async fn windows_token(
         &mut self,
         scopes: Vec<String>,
         interactive: bool,
         claims: Option<String>,
         account: Option<String>,
     ) -> Result<String, SignInError> {
-        self.code_done();
         let long = |text: &Option<String>| text.as_ref().is_some_and(|text| text.len() > MAX_PROMPT_TEXT);
         if scopes.iter().map(String::len).sum::<usize>() > MAX_PROMPT_TEXT || long(&claims) || long(&account) {
             return Err(SignInError::Refused(format!("the scopes, claims or account are over {MAX_PROMPT_TEXT} bytes")));
@@ -485,7 +627,7 @@ impl Host for HostState {
         if let Some(wam) = &self.env.fake_wam {
             return wam(&scopes, interactive, claims.as_deref()).map_err(SignInError::Refused);
         }
-        self.prompts()?;
+        let prompts = self.prompts()?;
         let store = self.secret_store().map_err(SignInError::Refused)?;
         let windows_accounts = match (&self.caller, &account) {
             (Caller::Event, None) => {
@@ -498,12 +640,19 @@ impl Host for HostState {
             module: &env.name,
             identity: env.wam.as_ref(),
             hosts: &env.hosts,
-            prompts: &env.sign_in,
+            prompts: &prompts,
             deadline: &deadline,
             store: &*store,
             calls: WINDOWS,
         };
         let token = wam.token(&windows_accounts, &caller, account.as_deref(), &mut pick, &scopes, interactive, claims.as_deref()).await;
+        if caller == Caller::SignIn
+            && !interactive
+            && pick.is_none()
+            && let Err(error) = &token
+        {
+            self.attempt.prompt_error(&self.deadline, error);
+        }
         self.pick = pick;
         token
     }
@@ -511,9 +660,35 @@ impl Host for HostState {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
+
+    #[test]
+    fn cancelled_code_wins_over_expiry_and_stays_cancelled_after_a_page() {
+        let deadline = Deadline::default();
+        let (reply, answer) = oneshot::channel();
+        let code = CodeShown { answer: Some(answer), until: Instant::now(), ended: None };
+        let mut attempt = Attempt { code: Some(code), ..Default::default() };
+        reply.send(SignInReply::Cancelled).unwrap();
+        assert_eq!(attempt.check(&deadline), Some(CANCELLED));
+        attempt.code_done(&deadline);
+        // The extra check must not change the legacy HTTP result after a page took over.
+        assert_eq!(attempt.code_abandoned(&deadline), None);
+        attempt.prompt_error(&deadline, &SignInError::TimedOut);
+        attempt.binary = true;
+        assert_eq!(attempt.check(&deadline), Some(CANCELLED));
+    }
+
+    #[test]
+    fn binary_sign_in_keeps_the_first_prompt_failure() {
+        let deadline = Deadline::default();
+        for (error, why) in [(SignInError::TimedOut, TIMED_OUT), (SignInError::Refused("detail".into()), UNAVAILABLE)] {
+            let mut attempt = Attempt::default();
+            attempt.prompt_error(&deadline, &error);
+            attempt.cancel = Some(Arc::new(AtomicBool::new(true)));
+            attempt.binary = true;
+            assert_eq!(attempt.check(&deadline), Some(why));
+        }
+    }
 
     const CLIENT: &str = "client-x";
     const SCOPE: &str = "https://chat.example.com/.default";
@@ -684,14 +859,14 @@ mod tests {
         let mut asked = std::mem::replace(&mut t.asked, mpsc::channel(1).1);
         let user = tokio::spawn(async move {
             // The window lists what Windows knows; the user picks w2.
-            let (request, reply) = asked.recv().await.unwrap();
+            let (request, reply, _) = asked.recv().await.unwrap();
             assert_eq!(request, SignInRequest::WamPick { module: "m".into(), accounts: vec![account("w1"), account("w2")] });
             reply.send(SignInReply::Done(Some("w2".into()))).unwrap();
             // Then another sign-in, with another account: the WAM dialog over the window.
-            let (request, reply) = asked.recv().await.unwrap();
+            let (request, reply, _) = asked.recv().await.unwrap();
             assert_eq!(request, SignInRequest::WamPick { module: "m".into(), accounts: vec![account("w1"), account("w2")] });
             reply.send(SignInReply::Done(None)).unwrap();
-            let (request, reply) = asked.recv().await.unwrap();
+            let (request, reply, _) = asked.recv().await.unwrap();
             assert_eq!(request, SignInRequest::WamWindow { module: "m".into() });
             reply.send(SignInReply::Window(42)).unwrap();
             asked
@@ -727,7 +902,7 @@ mod tests {
         let (sender, mut asked) = mpsc::channel::<Prompt>(8);
         t.prompts = SignInPrompts::with_budget(sender, Duration::from_millis(200));
         tokio::spawn(async move {
-            while let Some((request, reply)) = asked.recv().await {
+            while let Some((request, reply, _)) = asked.recv().await {
                 let _ = reply.send(if matches!(request, SignInRequest::WamWindow { .. }) { SignInReply::Window(1) } else { SignInReply::Done(None) });
             }
         });
@@ -750,7 +925,7 @@ mod tests {
         let mut t = setup();
         let mut asked = std::mem::replace(&mut t.asked, mpsc::channel(1).1);
         tokio::spawn(async move {
-            let (_, reply) = asked.recv().await.unwrap();
+            let (_, reply, _) = asked.recv().await.unwrap();
             reply.send(SignInReply::Cancelled).unwrap();
         });
         let mut pick = None;

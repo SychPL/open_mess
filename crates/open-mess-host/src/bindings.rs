@@ -11,6 +11,7 @@ use crate::net;
 use crate::runtime::{
     AccountInfo, Attachment, HostEvent, HostState, Manifest, MediaAccess, NewMessage, Participant, SessionState, Target, ToolDecl, WamIdentity,
 };
+use crate::sign_in::Caller;
 use crate::storage::{Storage, StorageError};
 
 wasmtime::component::bindgen!({
@@ -75,7 +76,34 @@ impl websocket::Host for HostState {
     }
 
     async fn close(&mut self, conn: u32) {
-        self.sockets.close(conn);
+        self.sockets.guest_close(conn, self.caller == Caller::SignIn);
+    }
+
+    async fn open_binary(&mut self, url: String, headers: Vec<(String, String)>) -> Result<u32, http::HttpError> {
+        let net = &self.env.net;
+        let open = self.sockets.open_binary(net, &self.env.hosts, &url, &headers, self.caller == Caller::SignIn);
+        Ok(self.attempt.binary_io(&self.deadline, net.limits.connect_timeout, open).await?)
+    }
+
+    async fn send_binary(&mut self, conn: u32, data: Vec<u8>) -> Result<(), http::HttpError> {
+        let sign_in = self.caller == Caller::SignIn;
+        let send = self.sockets.send_binary(conn, sign_in, data);
+        let result = self.attempt.binary_io(&self.deadline, self.env.net.limits.connect_timeout, send).await;
+        // A cancelled flush can leave bytes buffered. Never retry them on the next send.
+        if matches!(result, Err(net::HttpError::Timeout | net::HttpError::Blocked(_))) {
+            self.sockets.discard_write(conn, sign_in);
+        }
+        Ok(result?)
+    }
+
+    async fn receive_binary(&mut self, conn: u32, wait_ms: u32) -> Result<Option<Vec<u8>>, http::HttpError> {
+        let receive = self.sockets.receive_binary(conn, self.caller == Caller::SignIn, wait_ms);
+        let message = self.attempt.binary_io(&self.deadline, std::time::Duration::MAX, receive).await?;
+        // The wait and call timers can fire together. Do not invite another poll then.
+        if message.is_none() && self.deadline.remaining().unwrap_or_default() <= limits::FETCH_MARGIN {
+            return Err(http::HttpError::Timeout);
+        }
+        Ok(message)
     }
 }
 

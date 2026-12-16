@@ -168,7 +168,8 @@ fn refresh_secret(oid: &str) -> keyring_core::Entry {
 /// Takes the sign-in page prompt and answers it as the redirect would: with `state` (the page's
 /// own when `None`) and the synthetic code. Returns the page's query.
 async fn answer_page(prompts: &mut mpsc::Receiver<Prompt>, state: Option<&str>) -> HashMap<String, String> {
-    let (request, reply) = tokio::time::timeout(Duration::from_secs(5), prompts.recv()).await.unwrap().unwrap();
+    let (request, reply, attempt) = tokio::time::timeout(Duration::from_secs(5), prompts.recv()).await.unwrap().unwrap();
+    assert!(attempt.is_none());
     let SignInRequest::OpenPage { module, url, redirect_prefix } = request else { panic!("expected a sign-in page, got {request:?}") };
     assert_eq!(module, "teams");
     assert_eq!(redirect_prefix, NATIVECLIENT);

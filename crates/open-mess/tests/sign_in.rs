@@ -7,6 +7,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use common::{Daemon, ECHO, daemon};
@@ -14,7 +15,7 @@ use open_mess::accounts::other_account;
 use open_mess::i18n::Lang;
 use open_mess::modules;
 use open_mess::ui::commands::{self, AccountDto, AnswerDto, SignInPromptDto};
-use open_mess::ui::sign_in::{NO_WINDOW, NOT_FROM_WINDOW, busy};
+use open_mess::ui::sign_in::{NO_WINDOW, NOT_FROM_WINDOW, busy, gone, window_gone};
 use open_mess::ui::{UiState, sign_in_page};
 use open_mess_host::SessionState;
 use open_mess_host::{SignInReply, SignInRequest, WamAccount};
@@ -137,9 +138,10 @@ async fn cancel_reaches_the_module() {
     assert!(commands::sign_in_answer(&state, page.id, AnswerDto::Cancelled).is_err());
 
     // Closing the window cancels too.
+    state.sign_ins.window_opened(1, None);
     let signing_in = add_account(&state);
     prompt(&state, "page").await;
-    state.sign_ins.window_closed();
+    state.sign_ins.window_closed(1);
     assert!(signing_in.await.unwrap().unwrap_err().contains("cancelled"));
 }
 
@@ -164,8 +166,9 @@ async fn cancelling_ends_the_whole_sign_in() {
     drop(active);
 
     // Closing the window before the module's first prompt cancels it too.
+    state.sign_ins.window_opened(1, None);
     let active = state.sign_ins.begin("m").unwrap();
-    state.sign_ins.window_closed();
+    state.sign_ins.window_closed(1);
     assert_eq!(offer(qr()).await, Ok(SignInReply::Cancelled));
     drop(active);
     // The next sign-in starts afresh.
@@ -216,14 +219,14 @@ async fn windows_accounts_are_picked_in_the_window() {
 
     // The WAM dialog's owner is the open window, answered without the user.
     assert_eq!(offer(SignInRequest::WamWindow { module: "m".into() }).await, Ok(SignInReply::Refused(NO_WINDOW.into())));
-    state.sign_ins.window_opened(7);
+    state.sign_ins.window_opened(1, Some(7));
     assert_eq!(offer(SignInRequest::WamWindow { module: "m".into() }).await, Ok(SignInReply::Window(7)));
     assert!(commands::sign_in_request(&state).is_none());
     // Closing the window ends the sign-in.
-    state.sign_ins.window_closed();
+    state.sign_ins.window_closed(1);
     assert_eq!(offer(SignInRequest::WamWindow { module: "m".into() }).await, Ok(SignInReply::Cancelled));
     // Not for a module that is not signing in.
-    state.sign_ins.window_opened(7);
+    state.sign_ins.window_opened(2, Some(7));
     assert_eq!(offer(SignInRequest::WamWindow { module: "other".into() }).await, Ok(SignInReply::Refused(NOT_FROM_WINDOW.into())));
 }
 
@@ -487,12 +490,12 @@ async fn a_page_off_the_approved_hosts_is_refused_before_it_shows() {
     tokio::spawn(sign_ins.clone().forward(requests, move |request| sign_in_page::page_allowed(&accounts, request)));
     let _active = sign_ins.begin("test-echo").unwrap();
     let (reply, answer) = oneshot::channel();
-    prompts.send((page("https://evil.example/start"), reply)).await.unwrap();
+    prompts.send((page("https://evil.example/start"), reply, sign_ins.attempt("test-echo"))).await.unwrap();
     assert!(matches!(answer.await, Ok(SignInReply::Refused(_))));
     assert!(sign_ins.shown().is_none());
     // An approved page still shows.
     let (reply, _answer) = oneshot::channel();
-    prompts.send((page("https://login.example.com/start"), reply)).await.unwrap();
+    prompts.send((page("https://login.example.com/start"), reply, sign_ins.attempt("test-echo"))).await.unwrap();
     for _ in 0..100 {
         if sign_ins.shown().is_some() {
             return;
@@ -500,4 +503,130 @@ async fn a_page_off_the_approved_hosts_is_refused_before_it_shows() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the approved page never showed");
+}
+
+/// After this, test-echo's `sign-in` tries a binary socket, which the host refuses to a sign-in
+/// that is cancelled, and reports success whatever the host answered.
+async fn sign_in_over_a_binary_socket(d: &Daemon) {
+    let echo = d.accounts.modules().handle("test-echo").unwrap();
+    echo.call("x", "sign-in-with", r#"{"how": "binary-before"}"#).await.unwrap();
+}
+
+#[tokio::test]
+async fn direct_account_sign_in_still_works_without_a_window_guard() {
+    let d = daemon(&[ECHO]).await;
+    sign_in_over_a_binary_socket(&d).await;
+    let added = d.accounts.sign_in("test-echo", None).await.unwrap();
+    assert_eq!(added.id, "test-echo:binary");
+}
+
+/// The module's call runs only for the sign-in that began in the window (or the administrative
+/// API): without one, or with another module's, nothing could cancel it.
+#[tokio::test]
+async fn a_sign_in_runs_only_for_the_one_that_began() {
+    let d = daemon(&[ECHO]).await;
+    let state = state(&d);
+    sign_in_over_a_binary_socket(&d).await;
+    assert_eq!(commands::sign_in_run(&state, "test-echo", None).await.unwrap_err(), gone());
+    let other = commands::sign_in_begin(&state, "other").unwrap();
+    assert_eq!(commands::sign_in_run(&state, "test-echo", None).await.unwrap_err(), gone());
+    drop(other);
+    // One that ended is none either.
+    drop(commands::sign_in_begin(&state, "test-echo").unwrap());
+    assert_eq!(commands::sign_in_run(&state, "test-echo", None).await.unwrap_err(), gone());
+    assert!(listed(&state).is_empty());
+    assert!(commands::sign_in_request(&state).is_none());
+}
+
+/// A sign-in that shows no prompt (yet) has nothing whose answer could tell the module's call that
+/// the user gave up: the sign-in's own flag does (spec 2026-12-16-binary-websocket, 6).
+#[tokio::test]
+async fn closing_the_window_before_any_prompt_fails_the_sign_in() {
+    let d = daemon(&[ECHO]).await;
+    let state = state(&d);
+    sign_in_over_a_binary_socket(&d).await;
+    state.sign_ins.window_opened(1, None);
+    let active = commands::sign_in_begin(&state, "test-echo").unwrap();
+    let cancelled = state.sign_ins.attempt("test-echo").unwrap();
+    state.sign_ins.window_closed(1);
+    // The module reports an account all the same; the host does not take it.
+    let failed = commands::sign_in_run(&state, "test-echo", None).await.unwrap_err();
+    assert!(failed.contains("sign-in cancelled"), "{failed}");
+    assert!(listed(&state).is_empty());
+    drop(active);
+
+    // The next sign-in has a flag of its own: the cancel before it does not reach it.
+    state.sign_ins.window_opened(2, None);
+    let active = commands::sign_in_begin(&state, "test-echo").unwrap();
+    let fresh = state.sign_ins.attempt("test-echo").unwrap();
+    assert!(cancelled.load(Ordering::SeqCst) && !fresh.load(Ordering::SeqCst));
+    let added = commands::sign_in_run(&state, "test-echo", None).await.unwrap();
+    assert_eq!((added.id.as_str(), added.display_name.as_str(), added.state.as_str()), ("test-echo:binary", "Binary", "online"));
+    drop(active);
+    // Over, so set: nothing of it can come later.
+    assert!(fresh.load(Ordering::SeqCst));
+    // The module still runs.
+    let echo = d.accounts.modules().handle("test-echo").unwrap();
+    assert!(echo.call("binary", "ended", "{}").await.is_ok());
+}
+
+/// The user's Cancel in the window ends the sign-in also when the module's call shows no prompt
+/// any more by the time it looks.
+#[tokio::test]
+async fn cancel_before_the_module_runs_fails_the_sign_in() {
+    let d = daemon(&[ECHO]).await;
+    let state = state(&d);
+    sign_in_over_a_binary_socket(&d).await;
+    let _active = commands::sign_in_begin(&state, "test-echo").unwrap();
+    // A code the module replaced once, cancelled through the id the window still had.
+    let offer = || {
+        let (reply, answer) = oneshot::channel();
+        state.sign_ins.offer(SignInRequest::Qr { module: "test-echo".into(), data: "x".into() }, reply);
+        answer
+    };
+    let _first = offer();
+    let clicked = commands::sign_in_request(&state).unwrap().id;
+    let second = offer();
+    assert_ne!(commands::sign_in_request(&state).unwrap().id, clicked);
+    commands::sign_in_answer(&state, clicked, AnswerDto::Cancelled).unwrap();
+    assert_eq!(second.await, Ok(SignInReply::Cancelled));
+    assert!(commands::sign_in_request(&state).is_none());
+    let failed = commands::sign_in_run(&state, "test-echo", None).await.unwrap_err();
+    assert!(failed.contains("sign-in cancelled"), "{failed}");
+    assert!(listed(&state).is_empty());
+}
+
+/// The configuration window starts a sign-in only while it is the open window (spec
+/// 2026-12-16-binary-websocket, 11); the administrative API needs none (tests/admin.rs).
+#[tokio::test]
+async fn a_closed_window_starts_no_sign_in() {
+    let d = daemon(&[ECHO]).await;
+    let state = state(&d);
+    let start = |window: &'static str| {
+        let state = Arc::clone(&state);
+        tokio::spawn(async move { commands::sign_in_start_in_window(&state, window, "test-echo", None).await })
+    };
+    // No window, and a window closed before its request came.
+    assert_eq!(start("1").await.unwrap().unwrap_err(), window_gone());
+    state.sign_ins.window_opened(1, None);
+    state.sign_ins.window_closed(1);
+    assert_eq!(start("1").await.unwrap().unwrap_err(), window_gone());
+    // Reopened: the old window's late request starts nothing, and nothing reached the module.
+    state.sign_ins.window_opened(2, None);
+    assert_eq!(start("1").await.unwrap().unwrap_err(), window_gone());
+    assert!(commands::sign_in_request(&state).is_none());
+    // The open window's own does, one at a time; the old window's late close does not end it.
+    let signing_in = start("2");
+    let page = prompt(&state, "page").await;
+    assert_eq!(start("2").await.unwrap().unwrap_err(), busy());
+    state.sign_ins.window_closed(1);
+    assert_eq!(commands::sign_in_request(&state).map(|prompt| prompt.id), Some(page.id));
+    finish(&state, page.id, "a");
+    assert_eq!(signing_in.await.unwrap().unwrap().id, "test-echo:a");
+    // Closing the open window ends the sign-in it started.
+    let signing_in = start("2");
+    prompt(&state, "page").await;
+    state.sign_ins.window_closed(2);
+    assert!(signing_in.await.unwrap().unwrap_err().contains("cancelled"));
+    assert_eq!(listed(&state), [("test-echo:a".to_string(), "online".to_string())]);
 }
