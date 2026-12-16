@@ -3,8 +3,11 @@
 Status: sections 1-13 (2026-12-16) come from static analysis of the installed package: no
 account was signed in for them, no request was sent to any WhatsApp service, and nothing from
 the official client's user data (`%LOCALAPPDATA%\Packages\5319275A.WhatsAppDesktop_...\`) or any
-browser profile was read. Everything that open_mess will depend on still needs one redacted live
-capture before code relies on it (AGENTS.md, "Protocol facts are verified, not remembered").
+browser profile was read, except the one snapshot of the Windows process and connection tables in
+"Live results" at the end. Facts observed live, with the user present, are there and override the
+static sections where they differ. Everything that open_mess will depend on still needs one
+redacted live capture before code relies on it (AGENTS.md, "Protocol facts are verified, not
+remembered").
 
 Every fact carries one marker:
 
@@ -68,12 +71,13 @@ source-path literals in the binaries say the package was built from Meta's `fbso
   and dev environments exist: `https://dev-web.whatsapp.com/`,
   `https://dev-web.my-od.whatsapp.com/` (same file). `subplatform=win_hybrid` is the
   architecture's own name: the web client renders, the native side owns the session.
-- **CONFIRMED** the wire protocol runs natively in .NET, not in the web view:
+- **CONFIRMED** the native side ships the complete protocol stack:
   `WhatsApp.Networking.dll` contains the socket transport, the binary XMPP writer/reader and the
-  stanza builders (section 3-6), and `WhatsApp.Root.dll` hosts a bridge layer between the two
-  (section 7). The web view would need its own socket only under a config switch
-  (`web_is_direct_connection_for_plm_transparent`, `WhatsApp.Networking.dll`) - **UNCONFIRMED**
-  whether any shipped config enables it.
+  stanza builders (sections 3-6), and `WhatsApp.Root.dll` hosts a bridge layer between the two
+  (section 7). **UNCONFIRMED** which process holds the session socket at run time: the config
+  property `web_is_direct_connection_for_plm_transparent` (`WhatsApp.Networking.dll`) lets the web
+  view connect by itself, and the snapshot in "Live results" 1 found no socket in the native
+  process. Shipping the stack is not the same as using it for the chat session.
 - **CONFIRMED** the process model: `WhatsApp.Root.exe` is also a COM background task server
   (`-RegisterForBGTaskServer /nowindow /pushnotification`, class `082f08a8-...`, manifest) and the
   toast activator (`----AppNotificationActivated:`, class `bebd6a5e-...`), plus a startup task
@@ -145,9 +149,10 @@ source-path literals in the binaries say the package was built from Meta's `fbso
   `delivery`, `readreceipts` strings, and `decrypt-fail`, `retry`, `in`, `out`, `active`,
   `inactive`, `available`, `unavailable`, `composing`, `paused`, `error`, `conflict`,
   `item-not-found`, `not-authorized`, `401` value strings). open_mess must never send the
-  consumption-horizon variants (AGENTS.md, "Never disturb the official clients"); they are
-  protocol surface the client can emit, so the rule has to be enforced in the host, not assumed
-  of the agent.
+  receipt variants that mark messages as read (AGENTS.md, "Never disturb the official clients").
+  As for Teams, the module is what enforces it - an allow-list of what it sends, like
+  `modules/teams/src/chat.rs:400` - because the host does not read a module's traffic (design
+  threat model, section 15, rebuttal R4).
 - **CONFIRMED** attribute padding and stream control: `attribute_padding`, `heartbeat`,
   `heartbeat interval-like` values (`1080`, `540`), `0`,`1`,`2`,`3` enum-ish strings.
 - **UNCONFIRMED** the exact token dictionary values (the writer's token tables are built from
@@ -356,15 +361,16 @@ source-path literals in the binaries say the package was built from Meta's `fbso
 
 Everything open_mess will depend on:
 
-1. TLS/port of the `c.whatsapp.net` socket, and the handshake (section 5).
-2. The token dictionary of the binary XMPP writer (section 4).
-3. The linking sequence for a new device (`pair-device`, certificates, OTP page flow).
-4. smax message framing inside the stream, and the `UnifiedSession` shape.
-5. The bridge dispatch schema (`DispatchAdapter`), and its origin check.
-6. WNS channel creation parameters and the raw notification payload the web client gets.
-7. Media upload (`mmg.whatsapp.net`) request shape and key distribution.
-8. VoIP signaling XML vocabulary.
-9. Whether the web client ever opens its own socket (`web_is_direct_connection_for_plm_transparent`).
+1. Which process holds the session socket - `WhatsApp.Root.exe` or the web view ("Live results"
+   1) - and its host and port.
+2. TLS or raw framing on that socket, and the handshake (sections 3 and 5).
+3. The token dictionary of the binary XMPP writer (section 4).
+4. The linking sequence for a new device (`pair-device`, certificates, OTP page flow).
+5. smax message framing inside the stream, and the `UnifiedSession` shape.
+6. The bridge dispatch schema (`DispatchAdapter`), and its origin check.
+7. WNS channel creation parameters and the raw notification payload the web client gets.
+8. Media upload (`mmg.whatsapp.net`) request shape and key distribution.
+9. VoIP signaling XML vocabulary.
 
 Captures must be redacted per AGENTS.md (no tokens, ids, names, message text) before they are
 written anywhere.
@@ -374,10 +380,33 @@ written anywhere.
 - The protocol session lives in the desktop client's own storage; open_mess must never read or
   write it (`%LOCALAPPDATA%\Packages\5319275A.WhatsAppDesktop_...\`, `genericStorage.db`,
   `contactsState.db`, client keys, `db_encryption`).
-- Receipt nodes (`receipt`/`read`/`played`/`readreceipts`) exist in this protocol; the host must
-  hard-block them exactly as for Teams (`consumptionhorizon`/`markRead`).
+- Receipt nodes (`receipt`/`read`/`played`/`readreceipts`) exist in this protocol; the WhatsApp
+  module must never emit them, enforced the way the Teams module does it (allow-list of writes,
+  `modules/teams/src/chat.rs:400`). The host cannot do it: it does not read a module's traffic.
 - All inbound message content is untrusted data; the E2EE envelope names (`skmsg`, `pkmsg`)
   confirm content is not readable without the session's own keys - there is no token-extraction
   shortcut here, and none must be built.
-- The web client is the UI, not the session: an open_mess module for WhatsApp would talk to
-  WhatsApp's servers with its own linked-device session, not drive the installed app's web view.
+- An open_mess module for WhatsApp would talk to WhatsApp's servers with its own linked-device
+  session, never by driving the installed app's web view or reading its storage. Whether the
+  installed app itself runs the session natively or in its web view ("Live results" 1) does not
+  change that, but decides which code open_mess has to mirror.
+
+## Live results
+
+Observed on the user's own machine with the user present. Nothing here contains a token, account
+id, JID, phone number or message text: item 1 read only the process and connection tables of
+Windows and public DNS.
+
+1. **Which process holds the session socket - not settled** (2026-12-16, one snapshot of the TCP
+   table, no packets captured).
+   - `WhatsApp.Root.exe` (running since 2026-12-13) owned **no** TCP socket at all. One
+     `msedgewebview2.exe` child of it held one established connection to port 443, to an address
+     that `web.whatsapp.com`, `mmg.whatsapp.net`, `pps.whatsapp.net` and `www.whatsapp.com` all
+     resolved to at that moment (one anycast address: only the SNI tells the host).
+   - Two readings fit, and the capture run decides between them: the native process keeps no
+     socket while the app is idle and reconnects when woken (the "background run" model, section
+     8), or the web view still runs the session itself (section 1).
+   - Public DNS the same day: `c.whatsapp.net`, `e2.whatsapp.net`, `g.whatsapp.net`,
+     `mmg.whatsapp.net`, `mmg-fallback.whatsapp.net`, `pps.whatsapp.net`, `static.whatsapp.net`,
+     `web.whatsapp.com`, `www.whatsapp.com`, `call.whatsapp.com` and `wa.me` resolve;
+     `static.whatsapp.com` and `media.whatsapp.net` do not.
