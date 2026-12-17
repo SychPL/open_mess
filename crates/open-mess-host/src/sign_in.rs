@@ -953,6 +953,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expiry_during_windows_account_lookup_prevents_the_picker() {
+        let mut t = setup();
+        let slow = WamCalls {
+            accounts: |_| {
+                std::thread::sleep(Duration::from_millis(100));
+                Ok(vec![account("w1")])
+            },
+            ..FAKE
+        };
+        // The QR receiver is gone, but the original budget still applies.
+        let code = CodeShown { answer: None, until: Instant::now() + Duration::from_millis(50), ended: None };
+        let mut attempt = Attempt { binary: true, code: Some(code), ..Default::default() };
+        let result = t.wam(slow).token(&[], &Caller::SignIn, None, &mut None, &scopes(), false, None, &mut attempt).await;
+        assert!(matches!(result, Err(SignInError::TimedOut)));
+        assert!(t.asked.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn expiry_while_waiting_for_the_window_prevents_the_windows_dialog() {
+        let mut t = setup();
+        let mut asked = std::mem::replace(&mut t.asked, mpsc::channel(1).1);
+        let until = Instant::now() + Duration::from_millis(250);
+        let code = CodeShown { answer: None, until, ended: None };
+        let mut attempt = Attempt { binary: true, code: Some(code), ..Default::default() };
+        let window = async {
+            let (request, reply, _) = tokio::time::timeout(Duration::from_secs(2), asked.recv()).await.unwrap().unwrap();
+            assert!(matches!(request, SignInRequest::WamWindow { .. }));
+            tokio::time::sleep_until(until.into()).await;
+            reply.send(SignInReply::Window(42)).unwrap();
+        };
+        let mut pick = None;
+        let login = async { t.wam(FAKE).token(&[], &Caller::SignIn, None, &mut pick, &scopes(), true, None, &mut attempt).await };
+        let (result, ()) = tokio::join!(login, window);
+        // The fake dialog always succeeds, so a late launch would have selected w3.
+        assert!(matches!(result, Err(SignInError::TimedOut)));
+        assert_eq!(pick, None);
+    }
+
+    #[tokio::test]
     async fn a_failed_windows_account_list_does_not_count_as_a_refused_prompt() {
         let mut t = setup();
         let mut attempt = Attempt::default();
