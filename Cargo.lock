@@ -4223,6 +4223,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "open-mess-whatsapp"
+version = "0.3.0"
+dependencies = [
+ "flate2",
+]
+
+[[package]]
 name = "openssl-probe"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

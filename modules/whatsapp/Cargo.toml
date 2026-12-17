@@ -1,0 +1,19 @@
+[package]
+name = "open-mess-whatsapp"
+description = "The WhatsApp platform module of open_mess (WebAssembly component)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# cdylib: the wasm32-wasip2 component the core loads; rlib: native tests.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Compressed inbound frames (frame.rs); pure Rust (miniz_oxide).
+flate2 = "1.1.10"
+
+[lints]
+workspace = true
