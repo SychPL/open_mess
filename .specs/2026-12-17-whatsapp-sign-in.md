@@ -398,7 +398,8 @@ session is already online, `restore` answers `Ok` at once.
 **The session timer** fires every second while a session or an owed removal exists, and
 never during `sign-in()` (section 7). A tick does at most one socket open (the only step
 that can block for seconds) and otherwise only polls. It first closes any socket that
-belongs to a device that is no longer the current one, then serves the session, then, when
+belongs to a device that is no longer the current one (the connection of the owed removal
+in progress is that removal's own and is not one of these), then serves the session, then, when
 the session is not in the middle of connecting, one owed removal ("State"):
 
 - **Receive**: up to 32 WebSocket messages or 200 ms a tick.
@@ -598,7 +599,10 @@ responder, node encoder, a primary-device key set) lives under `modules/whatsapp
   the new one current and the old one owed; with the storage unreadable, or the current
   device's secret unreadable, no removal is sent for it; an owed removal logs in with that
   device's keys, sends the removal and deletes entry, blob and secret, gives up after three
-  failed attempts, and treats a Removed failure as nothing to remove; a fifth entry pushes
+  failed attempts, and treats a Removed failure as nothing to remove; a removal whose
+  login takes several ticks keeps its connection across them; a 402 on that login uses up
+  none of the three attempts and puts the next one 900 s later; a refused LID login is
+  retried with the phone number before the entry is judged; a fifth entry pushes
   out the oldest; sign-out deletes the secret before the blob, and first sends the removals
   the account still owes; a registry that reads as nothing sends no removal.
 - **T7 pairing:** the QR text for known keys; six refs rotated on the client's schedule and
@@ -608,7 +612,8 @@ responder, node encoder, a primary-device key set) lives under `modules/whatsapp
   scan, between staging and send (nothing sent, staged record gone), and after the send
   (device left owed, then removed remotely on the timer); after 515 and after a plain
   close alike the sign-in succeeds only when the proving login gets `<success>`, fails and
-  deletes the staged device when that login is refused as Removed, and fails leaving it
+  deletes the staged device when that login is refused as Removed (a refused LID login
+  being first retried with the phone number, which can succeed), and fails leaving it
   owed when the login gets no answer; the budget's end; with a staged device left over and
   a server that stalls, everything before the first QR still ends within 18 s and does no
   removal; three failed reconnects while a QR is shown end the sign-in, a reconnect that
@@ -634,7 +639,8 @@ responder, node encoder, a primary-device key set) lives under `modules/whatsapp
   after login, across a reconnect and around sign-out. Every recorded outbound stanza is
   decoded and must match the table of section 11; the test fails on any other tag.
 - **T10 sign-out:** online (the stanza, then state gone), offline (state gone, the fixed
-  log line).
+  log line), and with a `timeout` from the open (no more socket I/O, state gone all the
+  same).
 - **T11 host:** section 8, with `test-echo`.
 - **T12 integration:** the built component loads in the host; its tools answer
   `not-supported` over MCP and the CLI alike (a read at once; `send`, `edit_message` and `react` under "with
@@ -767,3 +773,7 @@ phone-number retry too (Codex P2, GLM P3).
 
 R11 (after the tenth and last review round, not reviewed): an owed removal counts as done
 only on an `iq result`; an error or silence is a failed attempt (Codex R10 P2).
+
+R12 (from the commit review of the R2 to R11 text): the timer does not close the
+connection of the owed removal it is working on (Codex P2); T6, T7 and T10 cover the rules
+of R8 to R10 (GLM P2).
