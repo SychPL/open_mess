@@ -386,6 +386,7 @@ async fn probation_blocks_writes_and_window_saves() {
     refused(commands::delete_rule(&ui, "r1"));
     refused(commands::put_rule(&ui, rule("r1")).map(drop));
     refused(commands::sign_in_start(&ui, "test-echo", None).await.map(drop));
+    refused(commands::sign_in_start_in_window(&ui, "1", "test-echo", None).await.map(drop));
     refused(commands::decide(&ui, &waiting.action, true).await.map(drop));
     refused(commands::decide(&ui, &waiting.action, false).await.map(drop));
     // The window's language too: a rollback would undo it (spec 2026-10-30-ui-languages, 4.4).

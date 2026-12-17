@@ -629,6 +629,15 @@ pub async fn sign_in_start(state: &UiState, module: &str, account: Option<&str>)
     sign_in_run(state, module, account).await
 }
 
+/// [`sign_in_start`] for the configuration window numbered `window`: refused unless that window is
+/// still the open one, so a request of a window closed meanwhile starts no sign-in that nobody
+/// could cancel (spec 2026-12-16-binary-websocket, 11).
+pub async fn sign_in_start_in_window(state: &UiState, window: &str, module: &str, account: Option<&str>) -> Result<AccountDto, String> {
+    changes_allowed(state)?;
+    let _active = state.sign_ins.begin_in_window(module, window)?;
+    sign_in_run(state, module, account).await
+}
+
 /// The first step of a sign-in, refused at once while an update or another sign-in runs. The
 /// sign-in lasts as long as the returned guard; the administrative API keeps it in a task of its
 /// own (spec 2026-11-03-paperclip-plugin, 5.4).
@@ -637,9 +646,11 @@ pub fn sign_in_begin(state: &UiState, module: &str) -> Result<Active, String> {
     state.sign_ins.begin(module)
 }
 
-/// The second step: the module signs in, its prompts reaching the front end meanwhile.
+/// The second step: the module signs in, its prompts reaching the front end meanwhile. Only for
+/// the sign-in the first step began: without it nothing could cancel the module's call.
 pub async fn sign_in_run(state: &UiState, module: &str, account: Option<&str>) -> Result<AccountDto, String> {
-    let account = state.accounts.sign_in(module, account).await.map_err(text)?;
+    let cancel = state.sign_ins.attempt(module).ok_or_else(|| super::sign_in::gone().to_string())?;
+    let account = state.accounts.sign_in_attempt(module, account, Some(cancel)).await.map_err(text)?;
     Ok(account_dto(state, &state.accounts.modules().list(), account))
 }
 
@@ -698,7 +709,8 @@ pub fn sign_in_answer(state: &UiState, id: u64, answer: AnswerDto) -> Result<(),
         _ => None,
     };
     let reply = match (answer, page) {
-        (AnswerDto::Cancelled, _) => SignInReply::Cancelled,
+        // The user's Cancel means the sign-in, also when the code it was clicked on was just replaced.
+        (AnswerDto::Cancelled, _) => return state.sign_ins.cancel(id),
         (AnswerDto::Done(pasted), Some(redirect_prefix)) => SignInReply::Done(Some(pasted_page(pasted.as_deref(), &redirect_prefix)?)),
         (AnswerDto::Done(value), None) => SignInReply::Done(value),
     };

@@ -134,6 +134,12 @@ interface websocket {
     open: func(url: string, headers: list<tuple<string, string>>) -> result<u32, http-error>;
     send: func(conn: u32, text: string) -> result<_, http-error>;
     close: func(conn: u32);
+    // Binary sockets are polled, never delivered as callbacks. Poll regularly to drive
+    // control frames. Sign-in sockets last only until that sign-in returns.
+    open-binary: func(url: string, headers: list<tuple<string, string>>) -> result<u32, http-error>;
+    send-binary: func(conn: u32, data: list<u8>) -> result<_, http-error>;
+    // Up to 100 ms. None means pending, some([]) is an empty message. Stop on timeout.
+    receive-binary: func(conn: u32, wait-ms: u32) -> result<option<list<u8>>, http-error>;
 }
 
 // A peer connection with one data channel and nothing else (spec 2026-10-29-live-captions,

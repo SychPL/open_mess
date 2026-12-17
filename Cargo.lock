@@ -4166,6 +4166,7 @@ dependencies = [
  "open-mess-host",
  "p384",
  "psl",
+ "qrcode",
  "reqwest",
  "rtc",
  "rusqlite",

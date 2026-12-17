@@ -5,7 +5,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,7 @@ pub(crate) type Reply<T> = oneshot::Sender<Result<T, HostError>>;
 
 /// A call into one of the module's exports, sent by a `ModuleHandle`.
 pub(crate) enum Request {
-    SignIn(Reply<AccountInfo>),
+    SignIn(Option<Arc<AtomicBool>>, Reply<AccountInfo>),
     Restore(String, Reply<()>),
     SignOut(String, Reply<()>),
     EndSessions(String, Reply<()>),
@@ -59,7 +59,7 @@ impl Request {
     /// Whose call this is, for the sign-in imports.
     fn caller(&self) -> Caller {
         match self {
-            Request::SignIn(_) => Caller::SignIn,
+            Request::SignIn(..) => Caller::SignIn,
             Request::PauseEvents(_) | Request::ResumeEvents(_) => Caller::Event,
             Request::Restore(account, _) | Request::SignOut(account, _) | Request::EndSessions(account, _) | Request::Call { account, .. } => {
                 Caller::Account(account.clone())
@@ -76,7 +76,7 @@ impl Request {
     /// run: they take back what other people see.
     fn abandoned(&self) -> bool {
         match self {
-            Request::SignIn(reply) => reply.is_closed(),
+            Request::SignIn(_, reply) => reply.is_closed(),
             Request::Restore(_, reply) => reply.is_closed(),
             Request::Call { reply, .. } => reply.is_closed(),
             Request::GetAttachment { reply, .. } => reply.is_closed(),
@@ -356,7 +356,7 @@ impl Actor {
         let data = store.data_mut();
         data.caller = std::mem::take(&mut self.caller);
         data.pick = None;
-        data.code_shown = None;
+        data.attempt = Default::default();
         let value = within(&self.deadline, export(&module, &mut store)).await?;
         self.instance = Some((store, module));
         Ok(value)
@@ -456,11 +456,13 @@ impl Actor {
                 self.paused = false;
                 reply.send(Ok(())).ok();
             }
-            Request::SignIn(reply) => {
+            Request::SignIn(cancel, reply) => {
                 let result = self
-                    .run(|m, s| {
+                    .run(move |m, s| {
                         Box::pin(async move {
+                            s.data_mut().attempt.cancel = cancel;
                             let result = m.open_mess_module_module().call_sign_in(&mut *s).await?;
+                            s.data_mut().sockets.finish_sign_in();
                             Ok(s.data_mut().signed_in(result))
                         })
                     })
@@ -533,6 +535,44 @@ fn module_result<T, E: Into<ModuleError>>(result: Result<Result<T, E>, HostError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::{HttpError, blocked};
+    use crate::sign_in::Attempt;
+
+    #[tokio::test]
+    async fn binary_io_needs_a_budget_and_reserves_time_for_the_guest() {
+        let deadline = Deadline::default();
+        let mut attempt = Attempt::default();
+        for at in [None, Some(Instant::now() + limits::FETCH_MARGIN)] {
+            deadline.set(at);
+            let result = attempt.binary_io(&deadline, Duration::MAX, async { Ok(42) }).await;
+            assert_eq!(result, Err(HttpError::Timeout));
+        }
+        deadline.set(Some(Instant::now() + Duration::from_secs(5)));
+        let result = attempt.binary_io::<()>(&deadline, Duration::from_millis(10), std::future::pending()).await;
+        assert_eq!(result, Err(HttpError::Timeout));
+    }
+
+    #[tokio::test]
+    async fn cancellation_wins_over_a_stall_or_a_simultaneous_reply() {
+        let deadline = Deadline::default();
+        deadline.set(Some(Instant::now() + Duration::from_secs(5)));
+        for stall in [true, false] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut attempt = Attempt::default();
+            attempt.cancel = Some(cancel.clone());
+            let io = attempt.binary_io(&deadline, Duration::MAX, async {
+                cancel.store(true, Ordering::SeqCst);
+                if stall {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            });
+            let result = tokio::time::timeout(Duration::from_secs(2), io).await.unwrap();
+            assert_eq!(result, Err(blocked("sign-in cancelled")));
+            cancel.store(false, Ordering::SeqCst);
+            assert_eq!(attempt.binary_io(&deadline, Duration::MAX, async { Ok(()) }).await, result);
+        }
+    }
 
     #[test]
     fn paused_time_does_not_count() {

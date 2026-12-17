@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use tokio::sync::{mpsc, oneshot, watch};
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
@@ -15,7 +15,7 @@ use crate::hosts::HostList;
 use crate::limits::{self, Limits, ModuleLimiter};
 use crate::net::Net;
 use crate::rtc::{Allowed, Connections, Peers};
-use crate::sign_in::{Caller, CodeShown, SignInPrompts};
+use crate::sign_in::{Attempt, Caller, SignInPrompts};
 use crate::storage::Storage;
 use crate::timers::Timers;
 use crate::wam::WamAccount;
@@ -197,8 +197,8 @@ pub(crate) struct HostState {
     pub(crate) caller: Caller,
     /// The Windows account picked during the `sign-in` call that runs.
     pub(crate) pick: Option<WamAccount>,
-    /// A device or QR code on screen, which the `sign-in` call that runs polls for.
-    pub(crate) code_shown: Option<CodeShown>,
+    /// Prompt lifetime and cancellation, scoped to one export.
+    pub(crate) attempt: Attempt,
 }
 
 impl HostState {
@@ -225,7 +225,7 @@ impl HostState {
             guest_events,
             caller: Caller::default(),
             pick: None,
-            code_shown: None,
+            attempt: Attempt::default(),
         }
     }
 }
@@ -472,7 +472,12 @@ impl ModuleHandle {
 
     /// Runs the module's interactive sign-in and returns the account it signed in.
     pub async fn sign_in(&self) -> Result<AccountInfo, HostError> {
-        self.request(Request::SignIn).await
+        self.request(|reply| Request::SignIn(None, reply)).await
+    }
+
+    /// A sign-in bound to the window attempt that requested it.
+    pub async fn sign_in_with_cancel(&self, cancel: Arc<AtomicBool>) -> Result<AccountInfo, HostError> {
+        self.request(|reply| Request::SignIn(Some(cancel), reply)).await
     }
 
     /// Restores an account's session from its stored secrets (at daemon start).

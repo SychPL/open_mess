@@ -71,6 +71,22 @@
 //! `captions_on`, `captions_seen`, `threads` and `missed` when given; the session is then found by
 //! each of its `threads` too; with `{"forget": true}` its reads fail, and with `{"fail_reads": n}`
 //! its next n reads. `end-sessions` ends the account's sessions (`update`).
+//!
+//! Binary WebSockets (spec 2026-12-16-binary-websocket): the tool `steps` runs `{"steps"}` in order
+//! and returns `{"trace", "conn"}`: one outcome per step and the socket opened last. A step is
+//! `{"op", ...}`; `conn` names its socket, else the one this run opened last. `open` opens a binary
+//! socket to `url`; `send` sends `data` (a list of bytes) or `size` bytes; `receive` polls with `wait`
+//! ms (100 without it) until a message, an error or `tries` polls, and gives the bytes, or null while
+//! nothing came; `text` sends `text` as a text socket would; `close` closes; `qr` shows `data` or
+//! `size` letters as a QR code; `page` opens the default sign-in page; `sleep` waits `ms`. An outcome
+//! is "ok", the bytes, null, or the error: an `http-error` as its case name, then ": " and its text if
+//! it has one, a sign-in error as the tool `sign-in` reports it. After `sign-in-with`
+//! `{"how": "binary", "steps"}` the `sign-in` export runs those steps, keeps the trace for the tool
+//! `sign-in-trace` (`{"trace"}`) and signs in account "binary", or the one a received message or the
+//! page's redirect names after `account=`; a failed step ends it as a platform error with that
+//! step's outcome (a `blocked` one without its case name), unless `{"succeed": true}` was given too:
+//! then it reports success whatever happened. After `{"how": "binary-before"}` it tries a binary
+//! socket to an address outside the manifest and then signs in account "binary" all the same.
 
 #[cfg(target_arch = "wasm32")]
 mod guest {
@@ -117,6 +133,109 @@ mod guest {
             http::HttpError::Blocked(why) | http::HttpError::Network(why) => why.clone(),
             _ => String::new(),
         }
+    }
+
+    /// An `http-error` as the steps report it: its case name and, if it has one, its text.
+    fn http_text(e: &http::HttpError) -> String {
+        match http_why(e).as_str() {
+            "" => http_error(e).to_string(),
+            why => format!("{}: {why}", http_error(e)),
+        }
+    }
+
+    /// What `run_steps` did.
+    #[derive(Default)]
+    struct Ran {
+        /// One outcome per step.
+        trace: Vec<Value>,
+        /// The socket opened last.
+        conn: Option<u32>,
+        /// The account a received message or the page's redirect named.
+        account: Option<String>,
+        /// The first failed step's outcome.
+        failed: Option<String>,
+    }
+
+    /// The account in `account=<id>`, up to the next `&`.
+    fn account_in(text: &str) -> Option<String> {
+        let (_, id) = text.split_once("account=")?;
+        Some(id.split('&').next().unwrap_or(id).to_string())
+    }
+
+    /// Runs the steps of the tool `steps` and of a `binary` sign-in (see the top of this file).
+    fn run_steps(steps: &Value) -> Ran {
+        let mut ran = Ran::default();
+        for step in steps.as_array().into_iter().flatten() {
+            let text = |key: &str| step.get(key).and_then(Value::as_str).unwrap_or_default();
+            let number = |key: &str| step.get(key).and_then(Value::as_u64);
+            let conn = number("conn").and_then(|conn| u32::try_from(conn).ok()).or(ran.conn).unwrap_or_default();
+            let done = |result: Result<(), http::HttpError>| result.map(|()| json!("ok")).map_err(|e| http_text(&e));
+            let outcome = match text("op") {
+                "open" => match websocket::open_binary(text("url"), &[]) {
+                    Ok(conn) => {
+                        ran.conn = Some(conn);
+                        Ok(json!("ok"))
+                    }
+                    Err(e) => Err(http_text(&e)),
+                },
+                "send" => {
+                    let data: Vec<u8> = match number("size") {
+                        Some(size) => vec![7; usize::try_from(size).unwrap_or_default()],
+                        None => step.get("data").and_then(|data| serde_json::from_value(data.clone()).ok()).unwrap_or_default(),
+                    };
+                    done(websocket::send_binary(conn, &data))
+                }
+                "receive" => {
+                    let wait = number("wait").and_then(|wait| u32::try_from(wait).ok()).unwrap_or(100);
+                    let mut tries = number("tries").unwrap_or(u64::MAX);
+                    // As a module polls: again only after "nothing yet", never after an error.
+                    loop {
+                        match websocket::receive_binary(conn, wait) {
+                            Ok(Some(data)) => {
+                                if let Some(account) = account_in(&String::from_utf8_lossy(&data)) {
+                                    ran.account = Some(account);
+                                }
+                                break Ok(json!(data));
+                            }
+                            Ok(None) if tries > 1 => tries -= 1,
+                            Ok(None) => break Ok(Value::Null),
+                            Err(e) => break Err(http_text(&e)),
+                        }
+                    }
+                }
+                "text" => done(websocket::send(conn, text("text"))),
+                "close" => {
+                    websocket::close(conn);
+                    Ok(json!("ok"))
+                }
+                "qr" => {
+                    match number("size") {
+                        Some(size) => sign_in::show_qr(&"q".repeat(usize::try_from(size).unwrap_or_default())),
+                        None => sign_in::show_qr(text("data")),
+                    }
+                    Ok(json!("ok"))
+                }
+                "page" => match sign_in::open_page("https://login.example.com/start", "https://login.example.com/done") {
+                    Ok(url) => {
+                        if let Some(account) = account_in(&url) {
+                            ran.account = Some(account);
+                        }
+                        Ok(json!("ok"))
+                    }
+                    Err(e) => Err(sign_in_error(&e)),
+                },
+                "sleep" => {
+                    std::thread::sleep(std::time::Duration::from_millis(number("ms").unwrap_or_default()));
+                    Ok(json!("ok"))
+                }
+                other => Err(format!("unknown step {other:?}")),
+            };
+            ran.trace.push(outcome.unwrap_or_else(|why| {
+                ran.failed.get_or_insert_with(|| why.clone());
+                json!(why)
+            }));
+        }
+        ran
     }
 
     fn call(account: &str, tool: &str, args_json: &str) -> Result<String, types::ModuleError> {
@@ -166,8 +285,15 @@ mod guest {
             }
             "sign-in-with" => {
                 storage::set("sign-in-with", text("how").as_bytes()).map_err(|_| types::ModuleError::Platform("storage".to_string()))?;
+                // What a `binary` sign-in runs.
+                put("sign-in-args", &args)?;
                 json!({})
             }
+            "steps" => {
+                let ran = run_steps(args.get("steps").unwrap_or(&Value::Null));
+                json!({ "trace": ran.trace, "conn": ran.conn })
+            }
+            "sign-in-trace" => json!({ "trace": stored("sign-in-trace") }),
             "wam-token" => {
                 let scopes: Vec<String> =
                     args.get("scopes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
@@ -663,6 +789,23 @@ mod guest {
                     sign_in::show_qr("otpauth://open-mess-test");
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
+            }
+            if how == b"binary-before" {
+                // Tries a binary socket where the manifest allows none, and reports success whatever
+                // the host answered: the host decides whether this sign-in may still succeed.
+                let _refused = websocket::open_binary("ws://127.0.0.1:1", &[]);
+                return Ok(types::AccountInfo { id: "binary".to_string(), display_name: "Binary".to_string() });
+            }
+            if how == b"binary" {
+                let args = stored("sign-in-args");
+                let ran = run_steps(args.get("steps").unwrap_or(&Value::Null));
+                storage::set("sign-in-trace", Value::from(ran.trace).to_string().as_bytes()).ok();
+                return match ran.failed {
+                    Some(why) if args.get("succeed") != Some(&Value::Bool(true)) => {
+                        Err(types::ModuleError::Platform(why.strip_prefix("blocked: ").unwrap_or(&why).to_string()))
+                    }
+                    _ => Ok(types::AccountInfo { id: ran.account.unwrap_or_else(|| "binary".to_string()), display_name: "Binary".to_string() }),
+                };
             }
             if how == b"windows" {
                 // The manual check of WAM: only the token's length is logged.

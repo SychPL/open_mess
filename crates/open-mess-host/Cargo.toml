@@ -21,6 +21,7 @@ hyper-util = { version = "0.1.21", default-features = false, features = ["client
 keyring = "4.2.0"
 keyring-core = "1.0.1"
 psl = "2.1.245"
+qrcode = { version = "0.14.1", default-features = false }
 # rustls with the platform verifier (Windows certificate store, for TLS-inspecting company
 # proxies) and the system proxy settings; ring is the crypto provider (no cmake/NASM build).
 reqwest = { version = "0.13.5", default-features = false, features = ["http2", "rustls-no-provider", "system-proxy"] }

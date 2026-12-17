@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -252,8 +253,12 @@ impl Accounts {
     /// Signs in an account through its module's own sign-in and adds it (`Dodaj konto`), or signs
     /// in `again` an account the module has (`Zaloguj ponownie`): then the module must sign in
     /// that same account, else nothing changes. A failed sign-in adds nothing. The configuration
-    /// window calls it; no tool starts a sign-in (spec 8.8).
+    /// window uses the same path with its own cancellation flag. No tool starts a sign-in (spec 8.8).
     pub async fn sign_in(&self, module: &str, again: Option<&str>) -> Result<Account, Error> {
+        self.sign_in_attempt(module, again, None).await
+    }
+
+    pub(crate) async fn sign_in_attempt(&self, module: &str, again: Option<&str>, cancel: Option<Arc<AtomicBool>>) -> Result<Account, Error> {
         let lang = i18n::current();
         let handle = self.modules.handle(module).ok_or_else(|| Error::Account(not_running(module)))?;
         let expected = match again {
@@ -268,7 +273,11 @@ impl Accounts {
             },
             None => None,
         };
-        let info = handle.sign_in().await.map_err(|err| {
+        let result = match cancel {
+            Some(flag) => handle.sign_in_with_cancel(flag).await,
+            None => handle.sign_in().await,
+        };
+        let info = result.map_err(|err| {
             Error::Account(match lang {
                 Lang::Pl => format!("logowanie nie powiodło się: {err}"),
                 Lang::En => format!("sign-in failed: {err}"),
