@@ -777,3 +777,25 @@ only on an `iq result`; an error or silence is a failed attempt (Codex R10 P2).
 R12 (from the commit review of the R2 to R11 text): the timer does not close the
 connection of the owed removal it is working on (Codex P2); T6, T7 and T10 cover the rules
 of R8 to R10 (GLM P2).
+
+R13 (not reviewed as a round; corrections from re-reading the client for the wire constants,
+`docs/protocols/whatsapp.md`, "Wire constants", which is binding where this spec is vaguer):
+
+- The compressed flag of a frame is the mask `0x02`.
+- A certificate's `issuerSerial` must be present; absent is not the same as 0, so `proto.rs`
+  keeps the difference.
+- Signature verification follows the client: the signature's bits `0x60` of the last byte
+  must be clear, and beyond that the check is the plain Ed25519 equation, not the stricter
+  variant. A stricter check would refuse nothing an honest server sends, but the tests pin
+  the client's rule.
+- `pair-success`: `isChatDbLidMigrated` is checked only when `client-props` is present; a
+  failure there, like any failure other than a wrong HMAC or account signature, ends the
+  pairing without the error `iq` (the client sends `not-authorized` for those two only).
+  `device@jid` (the phone-number JID) is required, as in the client for ordinary accounts.
+- The answer to a server ping has no `id` (`type`, `to` only); the allow-list has it as its
+  own shape.
+- The payload writer writes the values the client sets explicitly even when they are
+  defaults (`passive`, `pull`, `releaseChannel`, `webSubPlatform`, empty `manufacturer`,
+  empty country), in ascending field order, and never sets `lidDbMigrated`.
+- Text content of a node is always sent as bytes; `to="s.whatsapp.net"` is a JID pair
+  without a user; attribute order is fixed per stanza as the doc lists it.
