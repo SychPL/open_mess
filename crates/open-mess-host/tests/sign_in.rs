@@ -271,8 +271,17 @@ async fn trace(echo: &ModuleHandle) -> Value {
 }
 
 /// Whether the sign-in failed as the platform error `why`.
+/// Failed for `why`, whether the module gave up or claimed a success the host did not take.
 fn failed_as(result: &Result<AccountInfo, HostError>, why: &str) -> bool {
-    matches!(result, Err(HostError::Module(ModuleError::Platform(text))) if text == why)
+    match result {
+        Err(HostError::Module(ModuleError::Platform(text))) | Err(HostError::SignInDiscarded { why: text, .. }) => text == why,
+        _ => false,
+    }
+}
+
+/// A success the host did not take: the reason, and the account the module reported.
+fn discarded_as(result: &Result<AccountInfo, HostError>, reason: &str, id: &str) -> bool {
+    matches!(result, Err(HostError::SignInDiscarded { why, account }) if why == reason && account.id == id)
 }
 
 fn account(id: &str) -> AccountInfo {
@@ -643,7 +652,8 @@ async fn a_cancelled_attempt_cannot_end_in_success() {
     assert_eq!(echo.sign_in().await.unwrap(), account("binary"));
     // Cancelled, that success is not taken, though the host never got as far as any I/O.
     let result = echo.sign_in_with_cancel(Arc::new(AtomicBool::new(true))).await;
-    assert!(failed_as(&result, CANCELLED), "{result:?}");
+    assert!(discarded_as(&result, CANCELLED, "binary"), "{result:?}");
+    assert_eq!(result.unwrap_err().to_string(), format!("platform error: {CANCELLED}"));
     assert_eq!(echo.sign_in_with_cancel(Arc::default()).await.unwrap(), account("binary"));
     assert_eq!(echo.state(), ModuleState::Running);
 }

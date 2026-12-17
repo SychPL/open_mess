@@ -467,7 +467,11 @@ impl Actor {
                         })
                     })
                     .await;
-                reply.send(module_result(result).map(Into::into)).ok();
+                let result = result.and_then(|signed_in| match signed_in {
+                    Ok(result) => module_result(Ok(result)).map(Into::into),
+                    Err((why, account)) => Err(HostError::SignInDiscarded { why: why.to_string(), account: account.into() }),
+                });
+                reply.send(result).ok();
             }
             Request::Restore(account, reply) => {
                 let result = self.run(move |m, s| Box::pin(async move { m.open_mess_module_module().call_restore(s, &account).await })).await;
