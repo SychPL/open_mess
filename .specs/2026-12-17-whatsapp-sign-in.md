@@ -5,7 +5,7 @@
 A new platform module, `modules/whatsapp` (package `open-mess-whatsapp`, module name
 `whatsapp`), that:
 
-1. links open_mess to a personal WhatsApp account as a linked device, with the QR code the
+1. links open_mess to one personal WhatsApp account as a linked device, with the QR code the
    phone scans under "Linked devices" (the flow WhatsApp Web uses),
 2. logs in again after a daemon restart without a new QR,
 3. keeps that session alive and reports its state (`online`, `offline`, `auth-required`),
@@ -80,8 +80,9 @@ Manifest: name `whatsapp`, platform `whatsapp`, `hosts = ["web.whatsapp.com"]`, 
   ends the connection (login traffic is a few KB; the caps are far under the host's 4 MiB).
 - After the handshake each frame is AES-256-GCM with the per-direction counter. A counter
   never wraps: at 2^32 - 1 the connection ends.
-- Decrypted frame: flag byte, then a node. Flag bit 2 means compressed: inflate with zlib
-  or gzip detection, output capped at 1 MiB. We never compress outbound.
+- Decrypted frame: flag byte, then a node. Flag bit 2 means compressed: inflate as the
+  client's decompressor does, which takes zlib, gzip and raw deflate (zlib and gzip by
+  their headers, anything else as raw deflate), output capped at 1 MiB. We never compress outbound.
 
 ### 3. Node codec (`node.rs`, `tokens.rs`)
 
@@ -110,9 +111,12 @@ error. Messages: `HandshakeMessage` (`ClientHello`, `ServerHello`, `ClientFinish
 
 ### 5. Handshake (`noise.rs`, `cert.rs`, `xeddsa.rs`)
 
-- Only `Noise_XX_25519_AESGCM_SHA256` is implemented, for pairing and for login. The four
-  NUL bytes the client appends to the name are the Noise rule for names under 32 bytes, so
-  the construction is standard Noise and is tested with public Noise test vectors.
+- Only `Noise_XX_25519_AESGCM_SHA256` is implemented, for pairing and for login. The doc
+  is binding for the bytes: the initial `h` is the 28-byte name followed by four NUL bytes,
+  not a hash of the name. That is also what the Noise specification prescribes
+  (`InitializeSymmetric`: a name of at most `HASHLEN` bytes is padded with zero bytes, a
+  longer one is hashed), so public Noise test vectors apply; T4 pins the initial `h`
+  itself, so the vectors are not the only witness.
 - `noise.rs` is a small symmetric state (`h`, `ck`, key, counter) over `sha2`, `hkdf` and
   `aes-gcm`, plus the three XX messages wrapped in `HandshakeMessage`. The handshake has its
   own 30 s limit; any failure ends the connection.
@@ -143,7 +147,11 @@ One file holds every value the server and the phone see, so a change is one revi
   `recentSyncDaysLimit` and `storageQuotaMb` all 0, `inlineInitialPayloadInE2EeMsg = false`,
   no `support*` flag set. No field declines history outright, and whatever the phone
   pushes arrives as encrypted messages this module never opens (M7),
-- the QR platform digit `9` (`OTHER_WEB_CLIENT`).
+- the QR platform digit `9` (`OTHER_WEB_CLIENT`),
+- the login payload of every login (the proving login, the session, an owed removal):
+  `passive = true` and `pull = true`, the values of the client's own first login, the
+  login counter from the device state starting at 0, and the connect attempt count. The
+  module then never sends `<active/>` and never pulls, so it stays passive (M4).
 
 open_mess presents itself as its own device, never as a named browser. Whether the server
 accepts these values is unconfirmed (M3); the fallback, if the live test shows a refusal,
@@ -151,8 +159,25 @@ is the web client's own values, changed by a spec amendment and not silently.
 
 ### 7. Pairing (`pair.rs`, inside `sign-in()`)
 
-1. Refuse when three accounts already exist (each holds a socket, the fourth socket is for
-   the sign-in). Clean up a pairing left behind by a crash ("State", pending record).
+This milestone connects **one WhatsApp account** per open_mess. It keeps every rule about
+sockets, state and timers simple, and the first live test is one account anyway; more
+accounts are a later spec.
+
+While `sign-in()` runs the host serves nothing else of this module: no timer tick fires,
+and a socket opened before the sign-in cannot be read, written or closed
+(`.specs/2026-12-16-binary-websocket.md`, point 5). So a sign-in does no work for the
+existing session or for owed removals, and uses only sockets it opens itself.
+
+Before the first QR a sign-in has the ordinary 30 s call limit, and what is left of it when
+the first QR appears is frozen and becomes the budget of every later binary operation of
+that sign-in (`sign_in.rs`, `binary_io`: the paused call clock stands still). A later socket
+open needs the host's full 10 s. So steps 1 to 4 may take 18 s at most by the module's own
+clock, counted from the start of the call and including the first open: that leaves 12 s,
+more than an open's 10 s plus the host's margin. A sign-in that has no `pair-device` by
+then ends with `platform("WhatsApp did not answer in time; try again")`. Steps 1 to 4 do
+no other network I/O.
+
+1. Read the registry ("State"). No network.
 2. Generate the Noise static key pair, the identity key pair, the registration id and one
    signed pre-key with its signature. They live in memory only until step 7.
 3. Open the socket, do the XX handshake with the registration payload.
@@ -161,116 +186,244 @@ is the web client's own values, changed by a spec amendment and not silently.
 5. Show the QR for the current ref with `show-qr`: `ref,b64(noise pub),b64(identity
    pub),b64(ADV secret),9`. Rotate as the client does: the first ref for 60 s, the others
    20 s each. When the six are used up, close the socket and go back to step 3 with the
-   same keys (a new connection brings new refs and a new ADV secret). The sign-in ends
-   with `platform("the QR code expired")` when the host's budget does, which the binary
-   operations report.
+   same keys (a new connection brings new refs and a new ADV secret). The sign-in ends when
+   the host's budget does, which the binary operations report.
 6. While waiting, poll `receive-binary` with 100 ms waits, answer server pings, send the
    client ping on the keepalive schedule. Any `blocked` or `timeout` from a binary
-   operation ends the sign-in at once with the matching fixed error and no further I/O.
+   operation ends the sign-in at once with no further I/O (the host puts its own fixed
+   error in place of whatever the module returns then). A connection that ends before
+   `pair-success` for any other reason (a network error, a close, a `stream:error`) is
+   replaced like used-up refs: back to step 3 with the same keys, three attempts, 1 s, 2 s
+   and 5 s apart. An attempt, here and after used-up refs, has 15 s by the module's clock
+   from just before its open to its `pair-device`, and fails when that runs out, whatever
+   the connection did meanwhile. The module cannot take a QR off the screen, so until a
+   new connection shows the next one the old QR stays visible and cannot be scanned
+   successfully: under a minute at worst (8 s of pauses and three attempts of 15 s). When the third attempt fails the sign-in ends with `platform("the
+   connection to WhatsApp was lost; try again")`, which removes the prompt.
 7. On `pair-success`:
    - parse it with the caps of the client's parser (`device-identity` 1..500 bytes),
    - check the HMAC with the ADV secret, in constant time,
    - verify the account signature,
    - require the account's LID, and `isChatDbLidMigrated` as the client does,
-   - on any failure answer the `iq` error `not-authorized` (the client's own answer), end
-     the connection and fail the sign-in with `platform`; nothing was stored,
+   - the one-account rule: when the slot holds a different account, this is a failed check
+     with the text `only one WhatsApp account can be connected for now; remove the current
+     one first`. The slot's account gives way only when the core evidently does not have
+     it: it was never confirmed ("State"), or the core has not restored it in this
+     instance's life and its device's secret is gone (the core removed the account while
+     the module was off). Its device then goes onto the owed list at promotion. An account
+     this instance restored or signed in never gives way, whatever a secret read says,
+   - on any failed check answer the `iq` error `not-authorized` (the client's own answer),
+     end the connection and fail the sign-in with `platform`; nothing was stored,
    - compute the device signature and the answer stanza,
-   - **persist the state** ("State"), and only when that succeeded
+   - **stage the new device** ("State"); the slot and the current device are not touched,
    - poll once more with a zero wait; a `blocked` or `timeout` there means the user
-     cancelled, so the state is deleted again and the sign-in fails without the answer
-     being sent,
+     cancelled before anything was sent, so the staged device is deleted and the sign-in
+     fails without the answer leaving,
    - send `pair-device-sign`. **This send is the point of no return**: from here the phone
-     may list the device.
-8. Wait up to 10 s for `stream:error code=515` or the connection's end. Both count as
-   success (M2 measures which one happens and when). A `blocked` or `timeout` in this wait
-   means the sign-in was cancelled after the phone accepted it: delete the state and fail
-   with `platform("sign-in was interrupted after the phone accepted it; remove the
-   open_mess device under Linked devices on the phone")`. ponytail: no remote unlink here,
-   because a cancelled sign-in can do no more network I/O; the keys are destroyed, so the
-   leftover entry on the phone is inert. Upgrade path: an owed-unlink record, if the live
-   test shows this happens in practice.
-9. Set the session timer, and return `account-info { id, display-name }`: `id` is the user
-   part of the account's LID followed by `@lid` (always present, stable across re-linking,
-   not a phone number), `display-name` is `+<phone number>` when `pair-success` carries the
-   phone-number JID and `WhatsApp` otherwise. The first login happens on the timer, on a
-   new socket.
+     may list the new device, and the owed list says so.
+8. Wait up to 10 s for `stream:error code=515` or the connection's end (M2 measures which
+   and when). Neither proves the server registered the device, so the sign-in then **proves
+   it by logging in**: a new socket, the handshake with the login payload of the new keys,
+   and a wait for the answer, 20 s at most.
+   - `<success>`: the device exists. Go on.
+   - a failure of the Removed class ("Session"): the server does not know the device.
+     Before that verdict a 400, 401 or 403 is retried once with the phone-number identity
+     when `pair-success` gave one, as in a session, but here always: the retry is a second
+     login with 20 s of its own, which the sign-in's budget covers, and its answer is read
+     by these same three rules. Only then delete the staged device and fail with `platform("the phone did not finish linking;
+     try again")`.
+   - anything else - no answer, a lost connection, a `blocked` or `timeout` (the sign-in
+     was cancelled or ran out after the phone accepted it): unknown. Fail the sign-in and
+     leave the staged device on the owed list; the session timer removes it from the
+     account if it exists.
+9. Promote the staged device ("State"). **Promotion is where the sign-in completes**: a
+   cancel that the host notices after it cannot undo it, and is handled by section 8. A device the slot held before goes onto the owed
+   list, so the timer removes it from the account: the phone would otherwise list two
+   open_mess devices. Its socket, which this call cannot touch, is closed by the first
+   timer tick.
+10. Set the session timer (on every way out of `sign-in()` when a session or an owed
+    removal exists), and return `account-info { id, display-name }`: `id` is the user part
+    of the account's LID followed by `@lid` (always present, stable across re-linking, not
+    a phone number), `display-name` is `+<phone number>` when `pair-success` carries the
+    phone-number JID and `WhatsApp` otherwise. The socket of step 8 is discarded with the
+    call; the session connects on the timer.
 
-A sign-in for an account that already exists replaces its state (new keys, new device) and
-drops its old session, after the new state is persisted.
+Signing a connected account in again therefore leaves it unserved for as long as the QR is
+on screen (up to 10 minutes): its connection will usually drop and the timer reconnects it
+afterwards, with the old device if the sign-in was abandoned before its promotion and with
+the new one after it. Calls to the module wait as well, as they do during any module's sign-in.
 
-### 8. Host change: a discarded success is signed out
+### 8. Host change: a discarded success reaches the account clean-up
 
 `.specs/2026-12-16-binary-websocket.md` (points 6 to 8) replaces a guest success with an
-error when the attempt was cancelled or expired at the final check. The host then knows the
-account id the guest returned but tells nobody, so `accounts.rs` cannot run its usual
-clean-up (`sign_out` and `delete_account_secrets` for an account that was not added), and
-the module is left holding a linked device open_mess has no account for.
+error when the attempt was cancelled or expired at the final check
+(`crates/open-mess-host/src/sign_in.rs`). The account the guest returned is dropped there,
+so `Accounts::sign_in_attempt` cannot run the clean-up it already has for a sign-in that
+ends without an account (`accounts.rs`, the branch after `refusal`): the module keeps a
+session and secrets for an account open_mess may not have.
 
-Change, in `crates/open-mess-host` where that replacement happens: before answering the
-replaced result, call the guest's `sign-out(id)` with the ordinary call limit and delete
-the secrets recorded for that id, exactly what `accounts.rs` does for a refused account.
-A trap or timeout in that `sign-out` is handled like any other. The error returned to the
-caller is unchanged. Test with `test-echo`: a guest that returns success after a cancel
-gets `sign-out` with its id, and its secret is gone.
+Change: the replaced result carries the account the guest returned (a new field on the
+host's sign-in error for this case, not shown to the user), and `sign_in_attempt` runs that
+same existing branch for it before returning the unchanged error text:
+
+- an account open_mess has (signed in again) keeps its row and is marked signed in again
+  with `renew`, which the existing branch does only for its "another account" case, so this
+  case is added to it; the module's new session is its session, nothing is signed out,
+- an account open_mess does not have gets `sign_out` and `delete_account_secrets`.
+
+For the first case the user must not be told the account was left as it was: the error
+text gets the addition the branch already uses for its "another account" case, `(signed in
+account <id> again)`.
+
+The decision stays in the daemon, which knows the accounts table; the host only stops
+hiding the id. A guest error that is replaced carries no account, and nothing changes for
+it. Tests with `test-echo`, through `Accounts`: success after a cancel for a new account
+(the module gets `sign-out`, its secret is gone, no account added) and for an existing one
+(no `sign-out`, the row stays).
 
 ### 9. State (`state.rs`)
 
-Per account, all of it secret or identifying:
+A **device** is what one pairing produced, all of it secret or identifying:
 
 - Noise static key pair, identity key pair, registration id, signed pre-key (id, pair,
   signature),
 - the signed device identity (ADV) and the primary's account key,
 - own device JID in LID form and, when known, in phone-number form,
-- flags: `revoked` (the server removed the device), and the login counter.
+- the `revoked` flag (the server removed the device), and the login counter.
 
-About 1 KB, written at pairing and on rare changes (revoked, counter). It does not fit one
-Windows credential as base64, and the messaging spec will add far larger state, so:
+About 1 KB, written at pairing and on rare changes. It does not fit one Windows credential
+as base64, and the messaging spec will add far larger state, so a secret holds a key and
+the storage holds a sealed blob. Devices are numbered by a generation that counts up.
 
-- secret `key` of the account: 32 random bytes, base64 (44 characters),
-- storage `state/<account>`: `01 || nonce (12 random bytes) || AES-256-GCM(key, state,
-  AAD = "open_mess/whatsapp/state/1" || account)`,
-- storage `accounts`: the list of account ids, at most 3,
-- storage `pending`: the account id of a pairing between "persist" and its return.
+- secret `key-<generation>` of the account: base64 of 32 random bytes.
+- storage `device/<generation>`: `01 || nonce (12 random bytes) || AES-256-GCM(key,
+  device, AAD = "open_mess/whatsapp/device/1" || account || generation)`. A change (the
+  login counter, `revoked`) seals it again under the same key with a fresh nonce.
+- storage `registry`, **one value**: the slot (the connected account, its current device's
+  generation, and whether the core has confirmed the account), the owed list (at most 4
+  entries of account, generation and attempts: devices the phone may list that are not the
+  current one), and the last generation given out. **Writing it is the commit point.**
 
-Write order at pairing: `pending`, then the blob, then the secret, then `accounts`; then
-`pending` is deleted once `sign-in()` is about to return success. Rules:
+Everything decided below is decided from that one value, read once: it cannot happen that
+the owed list is seen without the slot, so a failed read never makes a committed device
+look abandoned. A secret that cannot be read (the host reports that like a missing one)
+only ever means "this device cannot be used now". The slot's account is **confirmed** once
+the core has called `restore` for it (written to the registry at the start of that call),
+or, in memory, once a sign-in for it returned success in this instance.
 
-- A blob without its key, a key without a blob, or a blob that fails authentication is
-  never read as "no account": `restore` answers `auth-required`, the session state becomes
-  `auth-required`, and nothing is deleted.
-- At the start of every `sign-in()` and `restore`, a `pending` id that is not in `accounts`
-  has its blob and secret deleted (a crash mid-pairing; the phone may list an inert device,
-  the same case as step 8).
-- `sign-out` and a replaced pairing delete blob, secret and the `accounts` entry; a failed
-  delete is logged by kind and retried at the next `sign-in()` or `restore`.
+**Staging**, step 7: write the registry with the next generation and the new device on the
+owed list, write the device's blob, write its secret. Only then may `pair-device-sign`
+leave.
+
+**Promotion**, step 9, one registry write (the commit): the slot becomes the new device,
+the new device leaves the owed list, and the slot's previous device, if any, joins it.
+
+**The owed list** is worked on the session timer only, one entry at a time, never during
+`sign-in()`:
+
+- an entry equal to the slot's current device is dropped without any removal (the writes
+  above never produce one; the check guards the current device against a bug),
+- any other entry is an **owed removal**: log in with that device's keys, send
+  `remove-companion-device`, wait up to 3 s for the answer, and on an `iq result` delete the
+  entry, its blob and its secret. An `iq error`, or no answer in the 3 s, is a failed
+  attempt. A login the server refuses as Removed means there is nothing to remove.
+  A secret or blob that cannot be read is a failed attempt like any other, because the
+  host reports a read error and a missing value alike. After three failed attempts (1
+  minute apart) the entry, its blob and its secret are deleted anyway and one fixed line
+  is logged. A login answered with `<failure>` 402 (a temporary ban) is not one of the
+  three: the device can still be removed when the ban ends, so the next attempt is 900 s
+  later, as for a session, and the entry is given up only after 96 such answers in a row
+  (a day; the count is kept in memory),
+- a fifth entry pushes out the oldest, which is deleted with the same log line.
+
+Every crash point between staging and promotion leaves exactly one of: the old device
+current and the new one owed, or the new device current and the old one owed.
+
+Rules:
+
+- `restore` for an account that is not the slot's, whose blob or secret is missing, or
+  whose blob fails authentication answers `auth-required` and deletes nothing: none of
+  these is ever read as "no account". Signing the account in again replaces it.
+- `sign-out` deletes the device's secret first, then the blob and the slot. The secret is
+  what makes the blob readable, and the core checks and reports secret deletion itself
+  (`delete_account_secrets`). `storage.delete` reports nothing, so a blob that survives is
+  tolerated: it is sealed data whose key is gone.
+- The core deletes every secret of an account right after `sign-out` returns, the keys of
+  that account's owed devices included. So `sign-out` works the account's owed entries
+  itself, one attempt each while its 20 s last, and deletes what is left with the fixed log
+  line; a device that could not be removed then stays on the phone (README).
+- When the core removes the account while the module is turned off, no `sign-out` runs: the
+  secrets go, unreadable blobs of about 1 KB each stay until an account is linked again,
+  and the slot keeps naming the account. That does not lock the module: such an account
+  gives way to the next one that is linked (step 7).
+- The registry cannot tell "never written" from "could not be read" (`storage.get` reports
+  both as nothing). A registry read as nothing is treated as empty: no removal is ever sent
+  on that basis, and `restore` answers `auth-required` without deleting.
 - No message text, QR text or ADV secret is ever stored. The ADV secret lives in memory for
   one connection.
-- ponytail: one blob rewritten in place, relying on SQLite's atomic write. The messaging
+- **Known limit:** the owed list is worked only while the module runs a timer, and a timer
+  starts only from a call (`restore`, `sign-in`). A sign-in abandoned after the phone
+  accepted it, followed by a daemon restart with no WhatsApp account, leaves its device on
+  the phone until the next sign-in or until the user removes it there. The README says so.
+- ponytail: blobs are rewritten in place, relying on SQLite's atomic write. The messaging
   spec needs rotation and measured write rates; this one writes a blob a handful of times.
 
-### 10. Session (`session.rs`, on timers)
+### 10. Session (`session.rs`)
 
-`restore(account)` loads the state (`auth-required` when it is missing, unreadable or
-`revoked`) and sets the session timer; it does no network I/O itself. One timer drives all
-accounts, every second while any session exists:
+A connection is a small state machine (`connecting`, `handshake`, `waiting for success`,
+`online`) that advances by polling, so that it can be driven both from inside a call and
+from timer ticks. The module's own clock bounds it: 20 s from just before the open to
+`<success>`, the open itself being capped at 10 s by the host.
+A `timeout` from any binary operation (the call's budget nearly spent, or an open that
+took the host's 10 s) ends the network part of that call: the module does no more socket
+I/O in it and drops that socket. What the call owes locally is still done: `sign-out`
+deletes its state ("Sign-out"), every other call returns at once.
 
-- **Connect** when there is no socket and the backoff allows: XX handshake with the login
-  payload (`username`, `device`, login counter, `passive = true`, `pull = true`, and
-  `product = WHATSAPP_LID` semantics exactly as the doc gives them for the identity we
-  hold). At most one connect per timer call, so a tick stays far under the call limit.
-- **Receive**: drain up to 32 WebSocket messages or 200 ms a tick.
+**`restore(account)`** means "the session is up", which is how the core reads its answer
+(`Ok` shows the account online, an error offline, and offline accounts are restored again
+on the core's own schedule). It loads the state, then connects and logs in within the
+call:
+
+- `Ok` after `<success>`,
+- `auth-required` when the state is missing, unreadable or `revoked`, or the login ends in
+  the **Removed** class,
+- `platform` with a fixed text otherwise. While an account is **Stopped**, or its backoff
+  has not run out, `restore` answers that error without touching the network.
+
+A device has one connection at most. When the session timer has already begun a login for
+the account, `restore` opens nothing: it takes that connection's state machine over and
+polls it to its end within what is left of its 20 s, and answers by its outcome. When the
+session is already online, `restore` answers `Ok` at once.
+
+**The session timer** fires every second while a session or an owed removal exists, and
+never during `sign-in()` (section 7). A tick does at most one socket open (the only step
+that can block for seconds) and otherwise only polls. It first closes any socket that
+belongs to a device that is no longer the current one, then serves the session, then, when
+the session is not in the middle of connecting, one owed removal ("State"):
+
+- **Receive**: up to 32 WebSocket messages or 200 ms a tick.
+- **Reconnect** a lost session when its backoff allows, advancing the state machine over
+  the following ticks.
 - `<success>`: `host.session(account, online)`, backoff reset, login counter stored. No
   reply is sent (the client sends none).
 - **Removed** - `<failure>` 401, 403 or 406, `stream:error` with a `conflict` other than
   `replaced`, or code 516: set `revoked`, close, `host.session(account, auth-required)`, no
   reconnect, also after a restart. Before that, a failure 400, 401 or 403 on a LID login is
-  retried once with the phone-number identity when the state holds one, as the client does.
-- **Stopped** - `<failure>` 402 (temporary ban), 405 or 409 (client update required), and
-  `conflict type="replaced"`: `offline`, no reconnect until the daemon restarts, one fixed
-  log line naming the case. A new QR would not help, so this is not `auth-required`. For
-  405 and 409 the fix is a module release with a newer build (M5 measures how often).
+  retried once with the phone-number identity when the state holds one, as the client does,
+  The retry needs a new connection, whose open the host may hold for 10 s and the module
+  cannot shorten: it is made in the same attempt only when at least 12 s of the 20 s are
+  left, and otherwise is the first step of the next attempt, which then starts without
+  backoff. So an attempt never passes its 20 s. A login for an owed removal follows the
+  same rule, the "next attempt" being the entry's next one, due at once and not counted
+  as a failed attempt.
+- **Stopped** - `<failure>` 405 or 409 (client update required) and `conflict
+  type="replaced"`: `offline`, no reconnect until the daemon restarts, one fixed log line
+  naming the case. A new QR would not help, so this is not `auth-required`. For 405 and 409
+  the fix is a module release with a newer build (M5 measures how often).
 - **Temporary** - any other failure or stream error, and any connection loss: `offline`,
   then reconnect with the client's backoff (Fibonacci from 1 s to 900 s, 10% jitter).
+  `<failure>` 402 (a temporary ban) starts at the longest step, 900 s, so a banned account
+  is asked about four times an hour and comes back by itself when the ban ends.
 - **Keepalive**: the client ping after `15 s * (1 + random[0,1))` of silence; a socket
   with a request outstanding and nothing received for 20 s is closed as dead.
 - **Server ping**: answered with the `iq` result.
@@ -279,8 +432,9 @@ accounts, every second while any session exists:
   any of them in this milestone. What that makes the server do is M4.
 
 The session never sends `<active/>`, never pulls the offline backlog (`offline_batch`),
-uploads no pre-keys, requests no sync, and publishes no presence. A linked device that only logs in and pings is the smallest footprint the
-protocol allows; whether the server tolerates it for long is M4.
+uploads no pre-keys, requests no sync, and publishes no presence. A linked device that only
+logs in and pings is the smallest footprint the protocol allows; whether the server
+tolerates it for long is M4.
 
 ### 11. The outbound allow-list
 
@@ -293,7 +447,7 @@ and refuses anything else with an internal error (which closes the connection):
 | `iq type="result"` with `pair-device-sign` | answer to `pair-success` |
 | `iq type="error"` with `error code="401"` | answer to a `pair-success` that fails a check |
 | `iq type="get" xmlns="w:p"` | the client ping |
-| `iq type="set" xmlns="md"` with `remove-companion-device` | sign-out |
+| `iq type="set" xmlns="md"` with `remove-companion-device` | sign-out, an owed removal, the old device of an account linked again |
 
 Nothing with the tags `receipt`, `presence`, `chatstate`, `message`, `ack` or `call` can be
 built at all: the module has no constructor for them. This is the module-side form of the
@@ -302,10 +456,12 @@ module's traffic.
 
 ### 12. Sign-out
 
-`sign-out(account)`: if the session is online, or a login within 10 s succeeds, send
+`sign-out(account)`: if the session is online, or a login succeeds, send
 `remove-companion-device` with the device's own JID (LID form) and `reason="user_initiated"`,
-and wait up to 3 s for its answer, as the client does. Then, whatever happened: close the socket, delete the state, forget the
-account. When the remote removal did not happen, log one fixed line; the WIT call has no
+and wait up to 3 s for its answer, as the client does. The whole call is bounded at 20 s by
+the module's clock. Then, whatever happened, a `timeout` from a binary operation included:
+close the socket, delete the state ("State":
+the secret first), forget the account. When the remote removal did not happen, log one fixed line; the WIT call has no
 result to carry it, so the README section for WhatsApp says to check "Linked devices" on
 the phone after removing the account while offline. `end-sessions(account)` does nothing:
 this module shows other people nothing.
@@ -329,7 +485,7 @@ change that depends on them.
 | M3 | Are our `UserAgent`, `DeviceProps` and QR platform digit accepted, and how does the phone list the device? | values of "What the device says about itself" |
 | M4 | What does the server do with a device that stays passive, uploads no pre-keys and acks nothing, over 30 minutes and over a reconnect? | such a session |
 | M5 | Is an older client revision refused, and with which failure? | one build constant |
-| M6 | Which compressed format do inbound frames use? | zlib and gzip accepted |
+| M6 | Which compressed format do inbound frames use? | zlib, gzip and raw deflate accepted |
 | M7 | Does the phone show anything unusual (sync progress, warnings) for this device? | none expected |
 
 A result that needs different behaviour (for example acks, or `<active/>`) is a spec
@@ -356,9 +512,9 @@ amendment with its own review round, not a quiet code change.
 - **Logs:** fixed texts, states, stanza tags from the token tables, error codes, counts.
   Never a JID, a ref, a key, a QR text, an attribute value from the server or a parser
   error that quotes input.
-- **Other modules and accounts:** a failure of this module stays in it (host rule). Inside
-  the module, state is keyed by account and sealed with the account id as associated data,
-  so one account's blob does not open as another's.
+- **Other modules and devices:** a failure of this module stays in it (host rule). Inside
+  the module, a device blob is sealed with its account id and generation as associated
+  data, so one device's blob does not open as another's.
 - **The user's account:** this is an unofficial client of a service whose terms do not
   provide for one. The owner accepted that risk for his own account on 2026-12-17. The
   design keeps the footprint small and never impersonates a named official client.
@@ -402,14 +558,15 @@ Each step is one commit with its tests, `cargo xtask ci` green, reviewed.
 6. `state.rs`.
 7. `pair.rs` and `sign-in()`.
 8. `session.rs`: login, keepalive, dispatch, allow-list, `restore`, `sign-out`.
-9. README: the WhatsApp section (what works, the risk, removing the device).
+9. README: the WhatsApp section (what works, one account, the risk, removing the device,
+   and when a device has to be removed on the phone by hand).
 10. Live acceptance with the owner, then the measurements into the doc.
 
 ## Touched files
 
 - new: `modules/whatsapp/**`, `.specs/2026-12-17-whatsapp-sign-in.md`
-- `crates/open-mess-host/src/{actor,sign_in,runtime}.rs` and its tests,
-  `modules/test-echo/src/lib.rs` (section 8)
+- `crates/open-mess-host/src/{actor,sign_in,runtime}.rs`, `crates/open-mess/src/accounts.rs`
+  and their tests, `modules/test-echo/src/lib.rs` (section 8)
 - `docs/protocols/whatsapp.md`, `AGENTS.md` (unsafe list), `README.md`, `Cargo.lock`
 
 ## Tests
@@ -425,37 +582,65 @@ responder, node encoder, a primary-device key set) lives under `modules/whatsapp
   past the end, unknown tags) returns an error, never panics. A deterministic pseudo-random
   mutation loop over valid stanzas runs in CI.
 - **T3 protobuf:** known encodings, unknown fields skipped, caps.
-- **T4 Noise:** a published `Noise_XX_25519_AESGCM_SHA256` test vector (source cited in the
-  test) through the symmetric state; a full handshake against the test responder; a tampered
+- **T4 Noise:** the initial `h` equals the name with four NUL bytes, byte for byte, and
+  the `h` after the prologue is a constant computed in the test from the doc's formula; a
+  published `Noise_XX_25519_AESGCM_SHA256` test vector (source cited in the test) through
+  the symmetric state; a full handshake against the test responder; a tampered
   message at each position fails.
 - **T5 XEdDSA:** a known-answer verification vector from a public independent
   implementation (source cited); sign-then-verify over random keys and messages; signatures
   with the forbidden bits, a flipped bit, the wrong key, and a non-canonical point are
   refused. `cert.rs`: a valid test chain, and each of the six checks failing on its own.
-- **T6 state:** seal and open; a flipped byte, another account's blob, a missing key and a
-  missing blob all give `auth-required` and delete nothing; the pending clean-up after a
-  simulated crash at each write.
+- **T6 state:** seal and open; a flipped byte, another account's or another generation's
+  blob, a `key` that does not parse and a missing blob all give `auth-required` and delete
+  nothing; a simulated crash after each single write of staging and of promotion, followed
+  by a timer tick, ends in exactly one of: the old device current and the new one owed, or
+  the new one current and the old one owed; with the storage unreadable, or the current
+  device's secret unreadable, no removal is sent for it; an owed removal logs in with that
+  device's keys, sends the removal and deletes entry, blob and secret, gives up after three
+  failed attempts, and treats a Removed failure as nothing to remove; a fifth entry pushes
+  out the oldest; sign-out deletes the secret before the blob, and first sends the removals
+  the account still owes; a registry that reads as nothing sends no removal.
 - **T7 pairing:** the QR text for known keys; six refs rotated on the client's schedule and
   a second connection after them, with the same keys and a new ADV secret; a wrong HMAC and
   a wrong account signature answer `not-authorized` and store nothing; the state is fully
-  written before `pair-device-sign` leaves (order of the recorded writes); cancel before the
-  scan, between persist and send (nothing sent, state gone), and after the send (state
-  gone, the fixed error); 515 and a plain close both succeed; the budget's end; a fourth
-  account is refused; pairing an existing account again replaces its state.
-- **T8 session:** the login payload's fields; `<success>` gives `online`; each terminal
-  failure gives `auth-required`, sets `revoked` and stops reconnecting, also after a
-  restart; a refused version stops reconnecting without `auth-required`; backoff times;
-  the ping schedule and the dead-socket rule; a server ping is answered.
+  staged before `pair-device-sign` leaves (order of the recorded writes); cancel before the
+  scan, between staging and send (nothing sent, staged record gone), and after the send
+  (device left owed, then removed remotely on the timer); after 515 and after a plain
+  close alike the sign-in succeeds only when the proving login gets `<success>`, fails and
+  deletes the staged device when that login is refused as Removed, and fails leaving it
+  owed when the login gets no answer; the budget's end; with a staged device left over and
+  a server that stalls, everything before the first QR still ends within 18 s and does no
+  removal; three failed reconnects while a QR is shown end the sign-in, a reconnect that
+  completes the handshake and then gets no `pair-device` counting as failed after 15 s; a second account is refused at `pair-success` with nothing stored while the
+  first is confirmed, in a fresh instance that never restored it too, and when this
+  instance restored the first even though its secret reads as missing; it is accepted when
+  the first was never confirmed, or was not restored in this instance and has no secret; a
+  pairing connection that drops while the QR is shown is replaced and the next QR works; linking the connected account again keeps its device current until promotion,
+  survives a cancel at every step before promotion with the old session reconnecting afterwards, and on
+  success puts the old device on the owed list, whose removal the timer sends; a removal
+  answered with an error, or not answered, is tried three times before the entry goes.
+- **T8 session:** the login payload's fields; `restore` answers `Ok` only after
+  `<success>`, `auth-required` for each Removed case (which also sets `revoked` and stops
+  reconnecting, also after a restart), and `platform` without network I/O while Stopped or
+  backing off; the phone-number retry after a refused LID login; 405 stops reconnecting
+  without `auth-required`; 402 retries at 900 s; backoff times; the ping schedule and the
+  dead-socket rule; a server ping is answered; a server that accepts the connection and
+  then says nothing costs a tick no more than the open, and `restore` no more than 20 s; a
+  `timeout` from a binary operation ends the call's I/O at once; a `restore` that arrives
+  while the timer's login is under way opens no second socket and answers by that login.
 - **T9 allow-list:** the fake server sends one stanza of every inbound kind, including
   `message`, `receipt`, `presence`, `chatstate`, `call` and `notification`, during pairing,
   after login, across a reconnect and around sign-out. Every recorded outbound stanza is
   decoded and must match the table of section 11; the test fails on any other tag.
 - **T10 sign-out:** online (the stanza, then state gone), offline (state gone, the fixed
-  log line), and two accounts where the other one is untouched.
+  log line).
 - **T11 host:** section 8, with `test-echo`.
 - **T12 integration:** the built component loads in the host; its tools answer
-  `not-supported` over MCP and the CLI alike; Teams tools and aggregation are unchanged
-  with the module loaded; a trap injected into the WhatsApp module leaves Teams running.
+  `not-supported` over MCP and the CLI alike (a read at once; `send`, `edit_message` and `react` under "with
+  confirmation" when the core asks the module to describe the target, so that no approval
+  is shown; `set_status` as the core's own path for it gives); Teams tools and
+  aggregation are unchanged with the module loaded and no sign-in running; a trap injected into the WhatsApp module leaves Teams running.
 - **T13 logs:** after T7 to T10 no recorded log line contains a JID, a ref, a key, the QR
   text or any attribute value the fake server sent.
 
@@ -480,8 +665,105 @@ Only states, codes, counts and timings are written down.
 
 ## Rebuttal register
 
-No rejected findings.
+- Codex R2 P2 and GLM R2 P3, "an owed removal is lost when the daemon restarts with no
+  WhatsApp account": accepted as a documented limit, not fixed. No export runs when a
+  module loads (`manifest()` has no imports), so finishing it would need a new start-up
+  call in the module contract, a change out of proportion to a device entry the user can
+  remove on the phone and that the next sign-in removes anyway. Stated in "State" (Known
+  limit) and in the README step.
+- Codex R3 P2, "a storage read that fails once makes the module act on an empty view":
+  fixed as far as the module can (one value, and nothing destructive is done from an
+  empty one). What is left - a sign-in that starts from a registry it could not read
+  writes a new one, and the earlier account then needs a new QR - is not fixed:
+  `storage.get` cannot report a failure, and changing that is a change of the module
+  contract for every module, outside this spec.
+- Codex R4 P2, "one failed secret read lets another account replace the connected one":
+  fixed for every account this instance restored or signed in, which never gives way. Not
+  fixed for an account the core did not restore in this instance (a restore skipped after
+  a module crash) whose secret also fails to read at that moment: `secrets.get` cannot
+  report a failure either, same reason as above.
+- Codex R4 P2, "a fan-out tool waits for WhatsApp while its sign-in runs": rejected as out
+  of scope. A module serves one call at a time, so calls wait during the sign-in of any
+  module (Teams with a device code or a sign-in page as well, `actor.rs`, `serve`); this
+  spec adds no new wait and changes no core code path. Letting a fan-out skip a module
+  that is signing in is a core change of its own. T12 now says what it covers.
+- GLM R5 P2, "padding the Noise name with NUL bytes is not the Noise rule, the rule is to
+  hash a short name": rejected as a misreading of the Noise specification, whose
+  `InitializeSymmetric` pads a name of at most `HASHLEN` bytes with zero bytes and hashes
+  only a longer one. The useful half is taken: the spec no longer rests on that sentence,
+  the doc's bytes are binding, and T4 pins the initial `h`.
+- Codex R5 P2, "an agent's write to WhatsApp is put before the user for approval and only
+  then answers not-supported": rejected, and in R7 for a better reason than first given
+  (Codex's own R7 P3): under "with confirmation" the core calls `describe-target` before
+  it creates the approval (`pending.rs`, `Write::Confirm`), and this module answers
+  `not-supported` there, so `send`, `edit_message` and `react` show no approval at all.
+  `set_status` has its own path in the core, which this spec does not change; a module
+  cannot declare which shared tools it implements, and adding that is a change of the
+  tool registry for every module.
 
 ## Round changelog
 
 R1: initial design.
+
+R2: the account cap counts live sessions, so an account that needs a new QR can always be
+signed in again (Codex P2). A new pairing is staged beside the current state and promoted
+only on success, with the secret as the single commit point (Codex P2, P2; GLM P3); no
+account list is kept, so state the core does not know cannot take a slot (Codex P2, P2).
+`restore` logs in within the call, so its answer means what the core takes it to mean
+(Codex P2). A sign-in cancelled after the phone accepted it removes its device by itself
+instead of relying on an error text the host replaces (Codex P2). Deleting state is the
+secret first; a surviving blob is tolerated and said so (Codex P2). The discarded success
+is cleaned up by the daemon, which knows whether it has the account, not by the host
+(GLM P2). Connections advance by polling with the module's own time limits, and a binary
+`timeout` ends a call's I/O (GLM P3). A temporary ban is retried, not stopped (GLM P3).
+
+R3: one account per open_mess in this milestone, which removes the session cap and its
+contradictions (Codex P2) and bounds what a sign-in freezes: the host serves no timer and no
+earlier socket during `sign-in()`, so that is now stated, tested, and nothing in a sign-in
+depends on them (Codex P1, P2; GLM P2, P3). The old device of an account linked again and
+every abandoned pairing go onto an owed list that only the timer works, so a sign-in does
+no network clean-up before its first QR and stays within 25 s (GLM P2). A dropped
+connection after `pair-device-sign` no longer counts as success: the sign-in proves the
+device by logging in with it before promoting (Codex P2). The commit point and the owed
+list are in the module's one store, so an unreadable secret can never make a committed
+device look abandoned (Codex P2).
+
+R4: slot, owed list and generation are one stored value, so no partial read can separate
+them (Codex P2). Whether another account may take the slot is decided from a stored
+"confirmed" mark and the presence of the device's secret, not from what this instance
+happens to remember (Codex P2). `sign-out` works the account's owed removals itself,
+because the core deletes their keys right after it (Codex P2). The existing account's
+`renew` after a discarded success is spelled out (GLM P3), and the login payload's values
+are fixed in `identity.rs` (GLM P3).
+
+R5: an account this instance restored or signed in never gives way to another, whatever a
+secret read says (Codex P2). A pairing connection lost while the QR is shown is replaced
+(GLM P3). The fan-out wait during a sign-in is recorded as rejected (Codex P2).
+
+R6: the time before the first QR is 18 s, because what is left of the call limit then is
+every later socket open's budget (GLM P2). A lost pairing connection gets three attempts
+and then ends the sign-in; that a stale QR can stay up meanwhile is said, not denied (Codex
+P2). Promotion is named as the point where a sign-in completes, a cancel after it is told
+to the user as "signed in again", and T7 no longer asks for the impossible (Codex P2). The
+initial Noise hash is pinned by the doc and by a test (GLM P2, otherwise rejected). Writes
+under "with confirmation" are recorded as rejected (Codex P2).
+
+R7: a replacement pairing connection has 15 s to bring `pair-device`, so a silent server
+cannot keep a stale QR up for the rest of the budget (Codex P2). `restore` takes over a
+login the timer has begun, and never opens a second connection for a device (Codex P2).
+
+R8: a secret or blob of an owed device that cannot be read is a failed attempt, not an
+immediate deletion (Codex P2). A `timeout` from a binary operation ends a call's network
+part only, and `sign-out` still deletes its state (Codex P2). T12 and the write-approval
+rebuttal follow the core's real order, `describe-target` before the approval (Codex P3).
+The phone-number retry stays inside the connection's 20 s (GLM P3).
+
+R9: the phone-number retry is made in the same attempt only when 12 s are left, since an
+open cannot be shortened (Codex P2). A temporary ban does not use up an owed removal's
+three attempts (Codex P2). Raw deflate is accepted like the client does (GLM P3).
+
+R10: the login that proves a pairing, and the login of an owed removal, make the
+phone-number retry too (Codex P2, GLM P3).
+
+R11 (after the tenth and last review round, not reviewed): an owed removal counts as done
+only on an `iq result`; an error or silence is a failed attempt (Codex R10 P2).
