@@ -472,8 +472,8 @@ taken from one and the same build.
   1, intermediate = 2}`, each `{details = 1, signature = 2}`, details `{serial = 1,
   issuerSerial = 2, key = 3, notBefore = 4, notAfter = 5}`. In order: both present with
   64-byte signatures; the intermediate's issuer serial is 0; its signature over the raw
-  `details` verifies under the root key built into the module (issuer `WhatsAppLongTerm1`;
-  taken from the bundle at implementation time, not copied here); the leaf's issuer serial
+  `details` verifies under the root key built into the module ("Wire constants"); the
+  leaf's issuer serial
   equals the intermediate's serial; the leaf's signature verifies under the intermediate's
   key; the leaf's key equals the decrypted server static key. The validity dates are parsed
   and not compared with the clock.
@@ -500,8 +500,8 @@ taken from one and the same build.
 
 - **CONFIRMED** codec `WAWap`, tables `WAWapDict`: 235 single-byte tokens and four secondary
   dictionaries of 256 strings each.
-- **CONFIRMED** a decrypted frame is a flag byte and a node. Flag bit 2 on receive means the
-  rest is compressed (`fflate.decompressSync`, which accepts gzip, zlib and raw deflate). The
+- **CONFIRMED** a decrypted frame is a flag byte and a node. `flag & 0x02` on receive means
+  the rest is compressed (`fflate.decompressSync`, which accepts gzip, zlib and raw deflate). The
   client never compresses what it sends. **UNCONFIRMED** which format the server uses.
 - **CONFIRMED** a node is a list header (`248` with a 1-byte size or `249` with a 2-byte
   size, size = `1 + 2 * attributes + (content ? 1 : 0)`), the tag, attribute pairs, then the
@@ -535,7 +535,8 @@ taken from one and the same build.
 - **CONFIRMED (client side)** after the scan (`WASmaxMdSetRegRPC`): `<iq type="set"
   xmlns="md"><pair-success>` with `<device-identity>` (1..500 bytes), `<device lid [jid]>`,
   `<platform name>`, `<jurisdiction>`, and optional `<biz>`, `<client-props>`,
-  `<encryption-metadata>`, `<companion_recovery_server_token>`.
+  `<encryption-metadata>`, `<companion_recovery_server_token>`. Field by field: "Wire
+  constants".
 - **CONFIRMED** what the client checks and signs (`WAWebHandlePairSuccess`,
   `WAWebAdvSignatureApi`):
   1. `device-identity` is `ADVSignedDeviceIdentityHMAC{details = 1, hmac = 2, accountType =
@@ -633,6 +634,152 @@ taken from one and the same build.
 - **CONFIRMED** linking by a phone-number code (`WAWebAltDeviceLinking*`) and a passkey
   family (`WAWebShortcakeLinking*`) also exist and end in the same `pair-success` handling.
   Not analysed.
+
+### Wire constants
+
+Exact values of the same build, for the code to depend on. All **CONFIRMED** in the module
+named. The token tables themselves are in `modules/whatsapp/src/tokens.rs`, generated from
+`WAWapDict` (235 single-byte tokens, 4 x 256 dictionary tokens, `DICT_VERSION = 3`).
+
+**Node codec tags** (`WAWap`). Integers are big-endian.
+
+| Tag | Value | Layout |
+| --- | --- | --- |
+| LIST_EMPTY | 0 | null value, or the absent user of a JID pair |
+| token | 1..235 | byte `n` is single-byte token `n - 1` |
+| DICTIONARY_0..3 | 236..239 | then one index byte |
+| - | 240..244 | invalid |
+| INTEROP_JID | 245 | user string, uint16 device, uint16 integrator, server string |
+| FB_JID | 246 | user string, uint16 device, server string |
+| AD_JID | 247 | domain-type byte, device byte, user string |
+| LIST_8, LIST_16 | 248, 249 | 1-byte or 2-byte size |
+| JID_PAIR | 250 | user (a string, or byte 0), server string |
+| HEX_8 | 251 | packed, alphabet `0123456789ABCDEF` |
+| BINARY_8, _20, _32 | 252, 253, 254 | 1-byte, 3-byte (low 20 bits) or 4-byte length |
+| NIBBLE_8 | 255 | packed, alphabet `0123456789-.` (the client decodes nibbles 12..15 to U+FFFD) |
+
+- Frame flag byte: the client tests `flag & 0x02` for "compressed" and always sends 0.
+- A node's list size counts the tag, two per attribute, and one for content; size 0 is an
+  error. Attributes go out in the order the client's code lists them (below).
+- String encoding, in order: `""` is `FC 00`; a single-byte token; a dictionary token
+  (dictionary 0 first); under 128 bytes, NIBBLE_8 when all characters are `0-9 . -`, else
+  HEX_8 when all are `0-9 A-F`; else BINARY by length. Packed form: one byte `ceil(len / 2)`
+  with `0x80` for an odd length, two characters per byte, high nibble first, an odd tail
+  padded with nibble 15. `-` is 10 and `.` is 11.
+- Text content is always sent as bytes (BINARY), never as a token or packed string. Integer
+  attributes are decimal strings.
+- Stanza ids: `<uint16>.<uint16>-<counter from 1>`, two random numbers chosen once.
+- AD JID domain types (`WAWapJid.DomainType`): 0 `s.whatsapp.net`, 1 `lid`, 128 `hosted`,
+  129 `hosted.lid`; a decoder also takes any even byte with bit 7 set as hosted. String
+  form `user:device@server`, or `user@server` for device 0. There is no agent byte.
+- `to="s.whatsapp.net"` is a JID pair without a user, bytes `FA 00 03`, not a bare token.
+- The device's own JID in a stanza is always the AD form (`WAWebCommsWapMd.DEVICE_JID`):
+  `F7 01 <device> <user>` for the LID, `F7 00 <device> <user>` for the phone number.
+- Device ids have at most two digits and a LID user at most 15 (`WAJids`).
+
+**Protobuf** (`WAWebProtobufsWa6.pb`, `WACert.pb`, `WAWebProtobufsAdv.pb`,
+`WAWebProtobufsCompanionReg.pb`). `v` varint, `b` bytes, `s` string, `m` message. The
+client's encoder writes fields in ascending number and writes every value that is set,
+`false`, `0` and `""` included; its decoder tells an absent field from a zero.
+
+| Message | Fields |
+| --- | --- |
+| `HandshakeMessage` | `clientHello` 2 m, `serverHello` 3 m, `clientFinish` 4 m |
+| `ClientHello`, `ServerHello` | `ephemeral` 1 b, `static` 2 b, `payload` 3 b |
+| `ClientFinish` | `static` 1 b, `payload` 2 b |
+| `CertChain` | `leaf` 1 m, `intermediate` 2 m |
+| `CertChain.NoiseCertificate` | `details` 1 b, `signature` 2 b |
+| its `Details` | `serial` 1 v, `issuerSerial` 2 v, `key` 3 b, `notBefore` 4 v, `notAfter` 5 v |
+| `ClientPayload` | `username` 1 v, `passive` 3 v, `userAgent` 5 m, `webInfo` 6 m, `pushName` 7 s, `connectType` 12 v, `connectReason` 13 v, `connectAttemptCount` 16 v, `device` 18 v, `devicePairingData` 19 m, `product` 20 v, `lc` 24 v, `pull` 33 v, `lidDbMigrated` 41 v (never set by this build) |
+| `UserAgent` | `platform` 1 v, `appVersion` 2 m, `mcc` 3 s, `mnc` 4 s, `osVersion` 5 s, `manufacturer` 6 s, `device` 7 s, `osBuildNumber` 8 s, `releaseChannel` 10 v, `localeLanguageIso6391` 11 s, `localeCountryIso31661Alpha2` 12 s, `deviceType` 15 v |
+| `AppVersion` (both) | `primary` 1 v, `secondary` 2 v, `tertiary` 3 v, `quaternary` 4 v, `quinary` 5 v |
+| `WebInfo` | `webSubPlatform` 4 v |
+| `DevicePairingRegistrationData` | `eRegid` 1 b, `eKeytype` 2 b, `eIdent` 3 b, `eSkeyId` 4 b, `eSkeyVal` 5 b, `eSkeySig` 6 b, `buildHash` 7 b, `deviceProps` 8 b |
+| `DeviceProps` | `os` 1 s, `version` 2 m, `platformType` 3 v, `requireFullSync` 4 v, `historySyncConfig` 5 m, `deviceName` 6 s |
+| `HistorySyncConfig` | `fullSyncDaysLimit` 1 v, `fullSyncSizeMbLimit` 2 v, `storageQuotaMb` 3 v, `inlineInitialPayloadInE2EeMsg` 4 v, `recentSyncDaysLimit` 5 v, `support*` flags 6..15, 17, 21, 22, 24..26, 28, 29 v, `onDemandReady` 16 v, `completeOnDemandReady` 18 v, `thumbnailSyncDaysLimit` 19 v, `initialSyncMaxMessagesPerChat` 20 v, `supportedBotChannelFbids` 23 repeated s |
+| `ADVSignedDeviceIdentityHMAC` | `details` 1 b, `hmac` 2 b, `accountType` 3 v |
+| `ADVSignedDeviceIdentity` | `details` 1 b, `accountSignatureKey` 2 b, `accountSignature` 3 b, `deviceSignature` 4 b |
+| `ADVDeviceIdentity` | `rawId` 1 v, `timestamp` 2 v, `keyIndex` 3 v, `accountType` 4 v, `deviceType` 5 v |
+| `ClientPairingProps` | `isChatDbLidMigrated` 1 v (others 2..8, 10 unused here) |
+
+| Enum | Values used |
+| --- | --- |
+| `UserAgent.Platform` | `WEB` 14 |
+| `UserAgent.ReleaseChannel` | `RELEASE` 0, `BETA` 1, `ALPHA` 2, `DEBUG` 3 |
+| `UserAgent.DeviceType` | `PHONE` 0, `TABLET` 1, `DESKTOP` 2 |
+| `ConnectType` | `WIFI_UNKNOWN` 1 |
+| `ConnectReason` | `USER_ACTIVATED` 1 |
+| `WebInfo.WebSubPlatform` | `WEB_BROWSER` 0 |
+| `Product` | `WHATSAPP` 0, `WHATSAPP_LID` 4 |
+| `DeviceProps.PlatformType` | `UNKNOWN` 0, `CHROME` 1, `FIREFOX` 2, `IE` 3, `OPERA` 4, `SAFARI` 5, `EDGE` 6, `DESKTOP` 7, `UWP` 21 |
+| `ADVEncryptionType` (account and device type) | `E2EE` 0, `HOSTED` 1, `NON_E2EE` 2 |
+
+**Certificate root** (`WAVerifyChainCertificateWA6`): serial 0, Curve25519 public key
+`142375574d0a587166aae71ebe516437c4a28b73e3695c6ce1f7f9545da8ee6b`. The label `WhatsAppLongTerm1` is not compared
+with anything. A certificate must carry `details`, a 64-byte `signature`, and in its details
+`serial`, `issuerSerial` and `key` (present with value 0 counts as present).
+
+**Signature scheme** (`WASignalSignatures`, Ed25519 primitives from `tweetnacl-1.0.3-fast`). Private keys
+are clamped X25519 scalars `k`; a "serialized" public key is `05` and the 32 bytes.
+
+- Sign `M` with 64 random bytes `Z`: `A` = the Ed25519 point `k * B` packed, sign bit kept;
+  `r = SHA-512(FE || FF x 31 || k || M || Z) mod L`; `R = r * B`;
+  `h = SHA-512(R || A || M) mod L`; `S = r + h * k mod L`; the signature is `R || S` with
+  bit 7 of its last byte replaced by the sign bit of `A`. `k` is never negated.
+- Verify: refuse when the last byte has `0x60` set; clear its bit 7; convert the Montgomery
+  `u` to `y = (u - 1) / (u + 1)`, pack it and set its sign bit from the signature's bit 7;
+  then an Ed25519 verification that recomputes `R` and compares the bytes. The client's
+  verification does not check `S < L` and does not refuse small-order points; a stricter
+  verifier accepts every signature this signer makes.
+
+| Signature | Key | Signed bytes |
+| --- | --- | --- |
+| intermediate certificate | the root key | its raw `details` |
+| leaf certificate | the intermediate's `key` | its raw `details` |
+| signed pre-key (`eSkeySig`) | our identity key | `05 \|\| signed pre-key public` |
+| ADV account signature (we verify) | `accountSignatureKey` (32 bytes) | `06 00 \|\| details \|\| identity public`; `06 05` when the inner `deviceType` is `HOSTED` |
+| ADV device signature (we sign) | our identity key | `06 01 \|\| details \|\| identity public \|\| accountSignatureKey` |
+
+`details` in the ADV rows is `ADVSignedDeviceIdentity.details`, and the identity public key
+is the 32 raw bytes. The HMAC of pairing is `HMAC-SHA256(ADV secret, HMAC.details)`; the
+client prefixes `06 05` only when `accountType` is `HOSTED` and the primary is the business
+app (`WAWebBizCoexGatingUtils`). The
+other prefixes of `WAWebAdvSignatureConstants` are `06 02` (key index list) and `06 06`
+(hosted device signature).
+
+**Registration fields** (`WAWebClientPayload`): `eRegid` = the registration id (1..16380)
+as 4 bytes big-endian; `eKeytype` = `05`; `eIdent` and `eSkeyVal` = 32 raw bytes; `eSkeyId`
+= 3 bytes big-endian, the first id is 1; `eSkeySig` = 64 bytes; `buildHash` = the 16 bytes
+of `MD5("2.3000.<revision>")`; `deviceProps` = the serialized `DeviceProps`. The web
+client's `userAgent` also carries `manufacturer = ""` and, without a UI region, an empty
+country, both as present fields.
+
+**Login identity** (`WAWebChatdLoginIdentity`): `username` = the user digits of the device
+JID as an integer, `device` = its device id (0 when none); a LID login adds `product =
+WHATSAPP_LID`, a phone-number login has no `product`. The client logs in by LID when it has
+no phone-number JID or a gate says so (a gk, true in this capture, before the first AB-props
+sync; AB prop `prefer_lid_for_chatd_login`, default off, after it).
+
+**Stanzas**, attributes in wire order (`S` = the pair JID `s.whatsapp.net`):
+
+| Stanza | Shape |
+| --- | --- |
+| result for `pair-device` | `<iq id to=<from> type="result"/>` |
+| `pair-device-sign` | `<iq id to=S type="result"><pair-device-sign><device-identity key-index="<decimal>">bytes</device-identity></pair-device-sign></iq>` |
+| pairing error | `<iq id to=S type="error"><error text="not-authorized" code="401"/></iq>` |
+| client ping | `<iq id type="get" xmlns="w:p" to=S/>`; the answer has `type="result"`, the same `id`, and `t` |
+| answer to a server ping | `<iq type="result" to=<from>/>`, without `id` |
+| unpair | `<iq to=S type="set" id xmlns="md"><remove-companion-device jid=<own AD JID> reason="user_initiated"/></iq>` |
+
+Inbound (client side): `pair-device` needs `from` = `s.whatsapp.net`, `xmlns="md"`, `id`,
+`type="set"` and six `ref`. `pair-success` reads `device-identity` (1..500 bytes), `device`
+(`lid`, optional `jid`, optional `beta`), `platform@name`, `jurisdiction` (`iso`, `cc`),
+and optionally `biz@name`, `client-props`, `encryption-metadata` (`version="1"`,
+`algorithm="aes-256-gcm"`, children `encrypted_key`, `nonce`, `encrypted_data`, `auth_tag`)
+and `companion_recovery_server_token`. The `isChatDbLidMigrated` rule applies only when
+`client-props` is present. `<failure>` needs `reason` (400..599) and `location`.
+`<stream:error>` is read as: a `conflict` child with `type`, else a `code` attribute, else
+an `ack` child, else an `xml-not-well-formed` child.
 
 ## Needs live capture
 
