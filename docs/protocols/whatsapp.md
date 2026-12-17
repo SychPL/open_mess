@@ -397,6 +397,243 @@ describes independent connections for companion devices. The documented
 [Business Platform](https://developers.facebook.com/documentation/business-messaging/whatsapp/overview)
 is for business numbers. Neither reference provides a personal-account client API for open_mess.
 
+## Web client linking and login, 2026-12-17
+
+How the public web client links itself as a device with a QR code and logs in afterwards.
+This is what an open_mess module implements; nothing here was taken from a signed-in session.
+
+**Evidence.** REA capture `ev_d6beb744d42ae09920d20286e714759883a9bd86215238f5132a80f60e878e35`
+of the signed-out page `https://web.whatsapp.com/` in a headless browser with a temporary
+profile: script response bodies only (no WebSocket frames, DOM, screenshot or storage), and
+nothing was executed afterwards. Client build `client_revision` 1059559109, wire version
+`2.3000.1059559109`. The scripts were split on the bundle's own `__d("<module>", ...)`
+boundaries; module and function names below are the bundle's. No QR value, key, ref or id
+was recorded.
+
+Markers in this section: **CONFIRMED** = read in the client code of this build.
+**CONFIRMED (client side)** = the client handles it; that the server does it, or tolerates a
+client that differs, is not shown by static analysis. **UNCONFIRMED** = open, to be measured
+in the first live test.
+
+Everything build-bound (client revision, token tables, dictionary version, root key) must be
+taken from one and the same build.
+
+### Transport
+
+- **CONFIRMED** URLs `wss://web.whatsapp.com/ws/chat` and `wss://web.whatsapp.com:5222/ws/chat`
+  (`WAWebOpenSocket`). The client opens both at once, keeps the first that opens and closes
+  the other (`openWebSocketsConcurrently`). This explains 443 in one start and 5222 in another
+  ("Live results" 2 and 5).
+- **CONFIRMED** no subprotocol, `binaryType = "arraybuffer"`. An optional query
+  `?ED=<base64url>` carries stored edge routing info; a new device has none.
+- **UNCONFIRMED** whether the server requires `Origin: https://web.whatsapp.com` or a browser
+  `User-Agent` on the upgrade.
+- **CONFIRMED** connection header, sent once before the first frame in the same WebSocket
+  message: `57 41 06 03` (`"WA"`, protocol 6, dictionary version 3; `WAWebOpenChatSocket`,
+  `WAWapDict.DICT_VERSION`). With stored routing info it is preceded by `"ED" 00 01`, a
+  3-byte big-endian length and the routing bytes.
+- **CONFIRMED** framing: a 3-byte big-endian length, then the payload (`WAFrameSocket`).
+  Frames are not aligned with WebSocket messages on receive: the reader appends every
+  message to one buffer and takes complete frames from it. On send the client writes one
+  frame per WebSocket message.
+- **CONFIRMED** keepalive is an application ping, `<iq id type="get" xmlns="w:p"
+  to="s.whatsapp.net"/>`, sent when nothing is pending after `15 s * (1 + random[0,1))`
+  (`WAComms.maybeScheduleHealthCheck`). After any request the socket counts as dead when
+  nothing arrives within 20 s. The server may ping too: an `iq` with `xmlns="urn:xmpp:ping"`
+  is answered with `<iq type="result" to=<from>/>` (`WAWebHandleStanzaCommon.handleIq`).
+- **CONFIRMED** reconnect backoff: Fibonacci from 1 s to 900 s with 10% jitter
+  (`WAWebCommsConfigBase`).
+
+### Handshake
+
+- **CONFIRMED** Noise names (`WAWebOpenChatSocket`): `Noise_XX_25519_AESGCM_SHA256` (full
+  handshake, the one a new device uses), `Noise_IK_25519_AESGCM_SHA256` (resume, only with a
+  stored server static key) and `Noise_XXfallback_25519_AESGCM_SHA256`. XX and IK are padded
+  with four NUL bytes to 32 bytes.
+- **CONFIRMED** symmetric state (`WANoiseHandshake`): `h` = the name when it is 32 bytes,
+  else its SHA-256; `ck = h`; then `h = SHA256(h || 57 41 06 03)`. `authenticate(x)`:
+  `h = SHA256(h || x)`. `mixIntoKey(dh)`: counter 0, `HKDF-SHA256(salt = ck, ikm = dh, no
+  info, 64 bytes)`, first half the new `ck`, second half the AES key. Encryption is
+  AES-256-GCM with a 12-byte IV of 8 zero bytes and the 32-bit big-endian counter, `h` as
+  associated data, a 16-byte tag, then `h = SHA256(h || ciphertext)`. `finish()`:
+  `HKDF(salt = ck, empty ikm, 64 bytes)`, first half the client's write key, second half its
+  read key.
+- **CONFIRMED** after the handshake (`WANoiseSocket`): AES-256-GCM per frame, a counter per
+  direction from 0, the same IV layout, no associated data.
+- **CONFIRMED** messages are protobuf `HandshakeMessage` (`WAWebProtobufsWa6.pb`):
+  `clientHello = 2`, `serverHello = 3`, `clientFinish = 4`; hello messages have
+  `ephemeral = 1`, `static = 2`, `payload = 3`, `ClientFinish` has `static = 1`,
+  `payload = 2`. Post-quantum fields exist and are not set by this build.
+- **CONFIRMED** XX sequence: client `ephemeral`; server `ephemeral`, encrypted `static`,
+  encrypted `payload` (the certificate chain), with the key mixes `ee` then `es`; client
+  encrypted `static`, mix `se`, encrypted `payload` (the `ClientPayload`). Keys are X25519,
+  32 raw bytes. The client's handshake timeout is 30 s.
+- **CONFIRMED** certificate check (`WAVerifyChainCertificateWA6`): payload `CertChain{leaf =
+  1, intermediate = 2}`, each `{details = 1, signature = 2}`, details `{serial = 1,
+  issuerSerial = 2, key = 3, notBefore = 4, notAfter = 5}`. In order: both present with
+  64-byte signatures; the intermediate's issuer serial is 0; its signature over the raw
+  `details` verifies under the root key built into the module (issuer `WhatsAppLongTerm1`;
+  taken from the bundle at implementation time, not copied here); the leaf's issuer serial
+  equals the intermediate's serial; the leaf's signature verifies under the intermediate's
+  key; the leaf's key equals the decrypted server static key. The validity dates are parsed
+  and not compared with the clock.
+- **CONFIRMED** the client payload travels inside the handshake, registration or login
+  chosen per connection (`isRegistered ? getClientPayloadForLogin :
+  getClientPayloadForRegistration`). A connection's identity is fixed at handshake time.
+- **CONFIRMED** `ClientPayload` of a new device: `passive = 3` false, `pull = 33` false,
+  `connectType = 12`, `connectReason = 13`, `userAgent = 5` (`platform` WEB 14,
+  `appVersion {2, 3000, <revision>}`, `releaseChannel` RELEASE, device and locale fields
+  from the browser), `webInfo = 6 {webSubPlatform}` WEB_BROWSER, and `devicePairingData =
+  19`: `eRegid = 1` (4 bytes big-endian), `eKeytype = 2` (`05`), `eIdent = 3`, `eSkeyId = 4`
+  (3 bytes big-endian), `eSkeyVal = 5`, `eSkeySig = 6`, `buildHash = 7` (MD5 of the version
+  string), `deviceProps = 8` (serialized `DeviceProps`: `os`, `version`, `platformType`,
+  `requireFullSync`, `historySyncConfig`).
+- **CONFIRMED** a registered device sends instead: `username = 1` (the numeric user part),
+  `device = 18`, `lc = 24` (login counter), `connectAttemptCount = 16`, `pushName = 7` when
+  known, `passive`, `pull = true`; for a LID login also `product = 20` WHATSAPP_LID, with a
+  fallback to the phone-number identity when the server refuses it.
+- **UNCONFIRMED** which `userAgent` and `DeviceProps` values the server accepts from a
+  client that is not a browser, and whether it refuses a revision that is not current (the
+  client has a `client_expiration` notice and a 5xx stream error path).
+
+### Node encoding
+
+- **CONFIRMED** codec `WAWap`, tables `WAWapDict`: 235 single-byte tokens and four secondary
+  dictionaries of 256 strings each.
+- **CONFIRMED** a decrypted frame is a flag byte and a node. Flag bit 2 on receive means the
+  rest is compressed (`fflate.decompressSync`, which accepts gzip, zlib and raw deflate). The
+  client never compresses what it sends. **UNCONFIRMED** which format the server uses.
+- **CONFIRMED** a node is a list header (`248` with a 1-byte size or `249` with a 2-byte
+  size, size = `1 + 2 * attributes + (content ? 1 : 0)`), the tag, attribute pairs, then the
+  content: a list of nodes, bytes, or a string or JID value.
+- **CONFIRMED** value tags: `0` empty; `1..235` a single-byte token; `236..239` dictionary
+  0..3 and an index byte; `245` interop JID; `246` FB JID; `247` AD JID (domain type, device,
+  user); `250` JID pair; `251` HEX_8 and `255` NIBBLE_8 packed strings (length byte with the
+  high bit for an odd length; alphabets `0-9 - .` and `0-9 A-F`); `252`, `253`, `254` bytes
+  with an 8, 20 or 32-bit length. Short strings that fit a packed alphabet are packed on
+  send. Stanza ids are `<random>.<random>-<counter>`.
+- The client's decoder trusts sizes and lengths. An open_mess decoder must cap depth, child
+  count and total size.
+
+### Pairing
+
+- **CONFIRMED** created locally before anything is shown (`WAWebRegistration`): a Noise
+  static key pair, a registration id (random 1..16380), an identity key pair, and one signed
+  pre-key signed with the identity key.
+- **CONFIRMED** the server starts pairing with `<iq type="set" xmlns="md"><pair-device>` and
+  exactly six `<ref>` children (`WASmaxMdSetToCompanionRPC`). The client answers `<iq
+  type="result" id=<same>/>` and generates a fresh ADV secret of 32 random bytes
+  (`WAWebAdvSignatureApi.generateADVSecretKey`).
+- **CONFIRMED** QR text (`WAWebLinkDeviceQrcode.react`): `ref , base64(Noise static public)
+  , base64(identity public) , base64(ADV secret) , platform digit`, comma-separated,
+  standard base64 with padding. Platform digits (`DEVICE_PLATFORM`): 0 unknown, 1 Chrome,
+  2 Edge, 3 Firefox, 4 IE, 5 Opera, 6 Safari, 7 Electron, 8 UWP, 9 other web client. Length:
+  137 characters plus the ref. **UNCONFIRMED** the ref's length.
+- **CONFIRMED** rotation (`WAWebHandlePairDevice`): the first ref is shown for 60 s, the
+  other five for 20 s each, then nothing. Only the ref changes. A refresh opens a new
+  connection, which brings a new `pair-device` and a new ADV secret.
+- **CONFIRMED (client side)** after the scan (`WASmaxMdSetRegRPC`): `<iq type="set"
+  xmlns="md"><pair-success>` with `<device-identity>` (1..500 bytes), `<device lid [jid]>`,
+  `<platform name>`, `<jurisdiction>`, and optional `<biz>`, `<client-props>`,
+  `<encryption-metadata>`, `<companion_recovery_server_token>`.
+- **CONFIRMED** what the client checks and signs (`WAWebHandlePairSuccess`,
+  `WAWebAdvSignatureApi`):
+  1. `device-identity` is `ADVSignedDeviceIdentityHMAC{details = 1, hmac = 2, accountType =
+     3}`; `HMAC-SHA256(ADV secret, details)` must equal `hmac` (for a hosted account the
+     input is `06 05 || details`).
+  2. `details` is `ADVSignedDeviceIdentity{details = 1, accountSignatureKey = 2,
+     accountSignature = 3, deviceSignature = 4}`; the account signature must verify under
+     the account key over `06 00 || details || identity public`.
+  3. The device signature is made with the device's identity key over `06 01 || details ||
+     identity public || account key`.
+  4. `keyIndex` comes from the inner `ADVDeviceIdentity{rawId = 1, timestamp = 2, keyIndex =
+     3, accountType = 4, deviceType = 5}`.
+  5. `client-props.isChatDbLidMigrated` must be true, or the client logs out.
+- **CONFIRMED** the answer: `<iq type="result" id=<same>><pair-device-sign><device-identity
+  key-index=<keyIndex>>` with the signed identity without the account key. On a failed check:
+  `<iq type="error"><error text="not-authorized" code="401"/></iq>`.
+- **CONFIRMED** the device's own ids come from `pair-success`: `device@lid` (required) and
+  `device@jid` (optional). No display name is in it.
+- **CONFIRMED** the signature scheme (`WASignalSignatures`): signing derives the Ed25519
+  public key from the X25519 private scalar, mixes 64 random bytes in, and stores the public
+  key's sign bit in bit 7 of the signature's last byte; verifying converts the Montgomery
+  public key to Edwards form, restores the sign bit, refuses signatures with bits `0x60` of
+  the last byte set, and runs an Ed25519 verification.
+
+### After pair-success
+
+- **CONFIRMED** the pairing connection never becomes a session: the login payload is only
+  ever sent in the `ClientFinish` of a new handshake.
+- **CONFIRMED (client side)** the client sends `pair-device-sign` and waits on the same
+  socket for `stream:error code=515`. Its handler (`WAWebHandleStreamError`) then stops the
+  connection, marks the device registered, clears the ADV secret and starts a new connection
+  with the login payload. The client has no timer that reconnects when 515 never comes.
+  Code 516 means "log out and start over".
+- **UNCONFIRMED** that the server always sends 515, how soon, and whether a client that
+  closes right after its answer is still registered.
+
+### State and traffic around the first login
+
+- **CONFIRMED** the minimum a client keeps to log in again without a QR: the Noise static
+  key pair, the identity key pair, the registration id, the signed pre-key with its id and
+  signature, the signed device identity, the primary's account key, and its own device JIDs
+  (LID form, and phone-number form when given). About 1 KB. The ADV secret is deleted at
+  login and must not be kept.
+- **CONFIRMED** the official client sends these by itself around the first login; whether
+  the server requires any of them from a linked device is **UNCONFIRMED**:
+  - the login payload with `passive = true` while start-up tasks are pending, `pull = true`,
+  - a pre-key upload (`iq xmlns="encrypt"`, 812 one-time pre-keys),
+  - `<iq xmlns="passive" type="set"><active/>` when the start-up tasks end or after 60 s,
+  - AB-props and media connection queries, app-state sync for the critical collections,
+  - `<ack>` for server notifications, receipts and messages,
+  - delivery, history-sync and retry receipts for incoming messages,
+  - `<presence>` with the push name when app state delivers it, and `<presence
+    type="available"|"unavailable">` when the UI becomes active or inactive,
+  - read and played receipts only from UI actions.
+- **CONFIRMED** neither presence nor a read or played receipt is part of logging in.
+- **CONFIRMED** on a successful login the server sends `<success>`; the client reads its
+  `t`, `lid`, `display_name`, `companion_enc_static`, `abprops` and `group_abprops`
+  attributes and builds no reply to it (`WAWebHandleSuccess`).
+- **CONFIRMED (client side)** the offline backlog is announced with `<ib><offline_preview>`,
+  the client pulls it with `<ib><offline_batch count=N/>`, and `<ib><offline count=N/>` ends
+  it. **UNCONFIRMED** whether nothing is delivered to a client that stays passive and never
+  pulls, and what `pull` in the login payload means to the server.
+- **CONFIRMED** what the web client puts in `DeviceProps` (`WAWebClientPayload`): `os` and
+  `version` parsed from the browser's user agent, `platformType` from the browser name,
+  `requireFullSync = false`, and a `historySyncConfig` with `storageQuotaMb` from the
+  browser's storage estimate, `inlineInitialPayloadInE2EeMsg = true`,
+  `thumbnailSyncDaysLimit = 60` and about ten `support*` flags set; the day, size, recent
+  and per-chat limits are unset. Its `userAgent` is constants (`WEB`, device `Desktop`, OS
+  version `0.1`, `mcc` and `mnc` `000`) plus locale and device type.
+- **CONFIRMED** no field declines history, and the client has no path that skips it: it logs
+  itself out after 3 minutes without the initial history, a rule of the client only.
+  **UNCONFIRMED** whether the phone honours zero limits or sends a first chunk anyway.
+
+### Logging out and being removed
+
+- **CONFIRMED** the client removes itself with (`WAWebUnpairDeviceJob`) `<iq
+  to="s.whatsapp.net" type="set" id xmlns="md"><remove-companion-device jid=<own device JID>
+  reason="user_initiated"/></iq>`. The JID is the device's own AD JID, LID form preferred,
+  phone-number form as the fallback. The client waits for the `iq` answer with a 3 s
+  timeout, closes the socket itself, and wipes its local state whether the answer came, was
+  an error, or timed out; it does not retry later. **UNCONFIRMED** whether the server checks
+  `reason`.
+- **CONFIRMED (client side)** `<failure reason>` at login (`WAWebHandleFailure`): 401 and
+  406 wipe and log out; 403 wipes (account locked); 402 is a temporary ban, no wipe; 405
+  and 409 force a client update, no wipe; 503 is service unavailable; 400, 500 and 501 are
+  only logged. On 400, 401 or 403 after a LID login, a client that also holds the
+  phone-number JID retries once with the phone-number identity.
+- **CONFIRMED (client side)** `stream:error` (`WAWebHandleStreamError`): `conflict
+  type="device_removed"`, and any conflict type other than `replaced`, wipes and logs out;
+  `conflict type="replaced"` stops the connection and keeps the credentials; 515 restarts
+  as a login; 516 logs out locally and restarts; other 5xx codes, `ack`,
+  `xml-not-well-formed` and unknown errors only close the socket.
+- **UNCONFIRMED** whether a device removed on the phone sees failure 401 or
+  `device_removed`.
+- **CONFIRMED** linking by a phone-number code (`WAWebAltDeviceLinking*`) and a passkey
+  family (`WAWebShortcakeLinking*`) also exist and end in the same `pair-success` handling.
+  Not analysed.
+
 ## Needs live capture
 
 Everything open_mess will depend on:
