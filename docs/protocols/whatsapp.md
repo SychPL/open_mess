@@ -660,7 +660,26 @@ named. The token tables themselves are in `modules/whatsapp/src/tokens.rs`, gene
 
 - Frame flag byte: the client tests `flag & 0x02` for "compressed" and always sends 0.
 - A node's list size counts the tag, two per attribute, and one for content; size 0 is an
-  error. Attributes go out in the order the client's code lists them (below).
+  error. Attributes go out in the order the client's code lists them (below). A size of
+  65536 or more has no list tag: the client writes such a node with no header at all, so an
+  encoder must refuse it.
+- Decoding: the tag and attribute keys must be strings; an attribute value may be any value.
+  Content is a node list or bytes: a token, a packed string or a JID in the content position
+  becomes the UTF-8 bytes of its string form.
+- String forms of the other JIDs (`WapJid.toString`): FB `user:device@msgr`, interop
+  `integrator-user:device@interop`; a JID pair without a user is just `server`.
+- Token numbers of the strings the login uses, as the byte on the wire (`n`), or `tag:index`
+  for a dictionary token: `s.whatsapp.net` 3, `type` 4, `from` 6, `id` 8, `jid` 12, `to` 17,
+  `message` 19, `result` 20, `xmlns` 22, `iq` 25, `t` 26, `ack` 27, `get` 41,
+  `urn:xmpp:ping` 43, `text` 56, `device` 59, `location` 61, `display_name` 72, `platform`
+  74, `abprops` 75, `success` 76, `key-index` 80, `version` 84, `w:p` 87, `set` 90, `code`
+  112, `lid` 118, `name` 137, `401` 141, `stream:error` 157, `error` 168, `not-authorized`
+  209, `url` 210, `device-identity` 230, `conflict` 236:14, `replaced` 236:17, `reason`
+  236:46, `companion_enc_static` 236:230, `ref` 237:80, `pair-device` 237:238, `failure`
+  238:60, `biz` 238:84. Not tokens: `md`, `pair-success`, `pair-device-sign`, `client-props`,
+  `jurisdiction`, `iso`, `cc`, `beta`, `encryption-metadata`,
+  `companion_recovery_server_token`, `remove-companion-device`, `user_initiated`,
+  `device_removed`, `group_abprops`, `xml-not-well-formed`.
 - String encoding, in order: `""` is `FC 00`; a single-byte token; a dictionary token
   (dictionary 0 first); under 128 bytes, NIBBLE_8 when all characters are `0-9 . -`, else
   HEX_8 when all are `0-9 A-F`; else BINARY by length. Packed form: one byte `ceil(len / 2)`
@@ -714,10 +733,41 @@ client's encoder writes fields in ascending number and writes every value that i
 | `DeviceProps.PlatformType` | `UNKNOWN` 0, `CHROME` 1, `FIREFOX` 2, `IE` 3, `OPERA` 4, `SAFARI` 5, `EDGE` 6, `DESKTOP` 7, `UWP` 21 |
 | `ADVEncryptionType` (account and device type) | `E2EE` 0, `HOSTED` 1, `NON_E2EE` 2 |
 
+**Handshake transcript** (`WANoiseHandshake`, `WAWebOpenChatSocket`), the calls in order,
+`e`/`s` the ephemeral and static keys, `c` the client and `s` the server:
+
+1. `h = name || 00 00 00 00` (32 bytes, not hashed), `ck = h`, `h = SHA256(h || 57 41 06 03)`.
+2. `ClientHello{ephemeral = e_c}`; `authenticate(e_c)`. Nothing else is mixed in: a generic
+   Noise library also hashes the (empty) payload of this message, the client does not.
+3. From `ServerHello`: `authenticate(e_s)`; `mixIntoKey(DH(e_c, e_s))`; decrypt `static`
+   (counter 0) to `s_s`; `mixIntoKey(DH(e_c, s_s))`; decrypt `payload` (counter 0).
+4. `ClientFinish`: encrypt `s_c` under the same key (counter 1); `mixIntoKey(DH(s_c, e_s))`;
+   encrypt the payload (counter 0); then `finish()`.
+
+`mixIntoKey` sets the counter to 0, and every encryption or decryption takes the counter and
+adds 1. The client's `ClientHello` has only `ephemeral` and its `ClientFinish` only `static`
+and `payload`. With the name as the first `h`, the hash, key derivation, IV and split are
+those of the Noise specification, so its public test vectors apply to them. Two things here
+are taken from that specification and RFC 5116 and were not read in the client itself
+(**UNCONFIRMED** until the first live handshake): that the counter goes up by one per
+operation (read: its reset and the IV layout), and that an encrypted field is the ciphertext
+followed by the 16-byte tag.
+
+**Keys** (`WASignalKeys`, `WAWebCryptoCurve25519`): a private key is 32 random bytes clamped
+at generation, `k[0] &= 248`, `k[31] = 64 | (k[31] & 63)`; the public key is X25519 of it
+and the base point 9; a shared secret is plain X25519 (no test of an all-zero result was
+seen, and the module makes none; not read line by line, **UNCONFIRMED**).
+
 **Certificate root** (`WAVerifyChainCertificateWA6`): serial 0, Curve25519 public key
 `142375574d0a587166aae71ebe516437c4a28b73e3695c6ce1f7f9545da8ee6b`. The label `WhatsAppLongTerm1` is not compared
 with anything. A certificate must carry `details`, a 64-byte `signature`, and in its details
-`serial`, `issuerSerial` and `key` (present with value 0 counts as present).
+`serial`, `issuerSerial` and `key` (present with value 0 counts as present). The client's
+steps, which the six checks of "Handshake" fold together: (1) `leaf` and `intermediate` are
+present; (2) the intermediate is complete; (3) its `issuerSerial` is 0; (4) the root signed
+its raw `details`; (5) the leaf is complete and its `issuerSerial` is the intermediate's
+`serial`; (6) the intermediate's `key`, which must be 32 bytes, signed the leaf's raw
+`details`; (7) the leaf's `key` is the decrypted server static key. Unknown fields are
+skipped (a newer certificate format adds some).
 
 **Signature scheme** (`WASignalSignatures`, Ed25519 primitives from `tweetnacl-1.0.3-fast`). Private keys
 are clamped X25519 scalars `k`; a "serialized" public key is `05` and the 32 bytes.
@@ -731,6 +781,11 @@ are clamped X25519 scalars `k`; a "serialized" public key is `05` and the 32 byt
   then an Ed25519 verification that recomputes `R` and compares the bytes. The client's
   verification does not check `S < L` and does not refuse small-order points; a stricter
   verifier accepts every signature this signer makes.
+- Verify, the details: bit 255 of `u` is ignored; `u = -1` gives `y = 0` (inferred, not read
+  in the client: the library inverts by exponentiation, which maps 0 to 0); a `u` whose `y`
+  is no curve point fails; `h = SHA-512(R || A || M) mod L`
+  with `A` as packed above (sign bit included), `R' = S * B - h * A`, and the packed `R'`
+  must equal the signature's first 32 bytes. The key is 32 bytes and the signature 64.
 
 | Signature | Key | Signed bytes |
 | --- | --- | --- |
@@ -745,14 +800,38 @@ is the 32 raw bytes. The HMAC of pairing is `HMAC-SHA256(ADV secret, HMAC.detail
 client prefixes `06 05` only when `accountType` is `HOSTED` and the primary is the business
 app (`WAWebBizCoexGatingUtils`). The
 other prefixes of `WAWebAdvSignatureConstants` are `06 02` (key index list) and `06 06`
-(hosted device signature).
+(hosted device signature); the web client signs with `06 01` for a hosted device too.
+
+Order and requirements in the client (`WAWebHandlePairSuccess`): the outer `details` and
+`hmac` must be present, then the HMAC; `accountSignatureKey` must be 32 bytes and
+`accountSignature` 64, then the account signature; then the device signature; the inner
+`keyIndex` must be present. The answer is re-encoded as `details` 1, `accountSignature` 3,
+`deviceSignature` 4. Only a wrong HMAC and a wrong account signature are answered with the
+error `iq`; a missing field or a bad length ends the pairing with no answer. The client keeps
+the account key (as the primary's identity, `05 || key`) and the signed identity.
+**UNCONFIRMED** how a client without the bundle's gate tells that the primary is the
+business app (which `platform@name` values mean it).
 
 **Registration fields** (`WAWebClientPayload`): `eRegid` = the registration id (1..16380)
 as 4 bytes big-endian; `eKeytype` = `05`; `eIdent` and `eSkeyVal` = 32 raw bytes; `eSkeyId`
 = 3 bytes big-endian, the first id is 1; `eSkeySig` = 64 bytes; `buildHash` = the 16 bytes
 of `MD5("2.3000.<revision>")`; `deviceProps` = the serialized `DeviceProps`. The web
 client's `userAgent` also carries `manufacturer = ""` and, without a UI region, an empty
-country, both as present fields.
+country, both as present fields. In full (`getWebUserAgent`): `platform` WEB, `appVersion`
+`{primary 2, secondary 3000, tertiary <revision>}`, `mcc` and `mnc` "000", `osVersion` "0.1",
+`manufacturer` "", `device` "Desktop", `osBuildNumber` "0.1", `releaseChannel` RELEASE,
+`localeLanguageIso6391` the UI language, the country, `deviceType` DESKTOP. Around it the
+registration payload has `passive` and `pull` false, both written, `webInfo
+{webSubPlatform}`, `connectType` WIFI_UNKNOWN and `connectReason` USER_ACTIVATED, and no
+`username`, `device` or `lc`. The registration id is drawn as `random below 16380, plus 1`.
+`DeviceProps.version` is left out when the client has no numeric OS version, and
+`requireFullSync = false` is written.
+
+**Login payload** (`getClientPayloadForLogin`): the same common part with `passive` and
+`pull` from the caller, plus `username`, `device`, `product` (below), `lc` (the login
+counter: 0 at the first login, plus 1 for each opened stream, back to 0 at 2^31 - 1),
+`connectAttemptCount` (counts from 0 per page, raised at the same moment), and `pushName`
+only when one is known and not empty.
 
 **Login identity** (`WAWebChatdLoginIdentity`): `username` = the user digits of the device
 JID as an integer, `device` = its device id (0 when none); a LID login adds `product =

@@ -799,3 +799,13 @@ R13 (not reviewed as a round; corrections from re-reading the client for the wir
   empty country), in ascending field order, and never sets `lidDbMigrated`.
 - Text content of a node is always sent as bytes; `to="s.whatsapp.net"` is a JID pair
   without a user; attribute order is fixed per stanza as the doc lists it.
+
+R14 (not reviewed as a round; the text catches up with the code of the cryptographic layer):
+the crate has `adv.rs` for the `pair-success` identity (HMAC, account signature, device
+signature); `curve25519-dalek` alone gives X25519 and the client's verification rule, so
+`x25519-dalek` and `ed25519-dalek` are not dependencies, and randomness is passed in by the
+caller (`getrandom` enters with the component glue); the certificate check has the doc's
+seven steps; T5 follows R13 (a non-canonical `S` is accepted as the client does, bits
+`0x60` are refused). Whether the phone is the business app, which decides the hosted HMAC
+prefix, cannot be read from `pair-success` by the documents we have: the module assumes it
+is not, and a business primary is out of scope with the business accounts themselves.

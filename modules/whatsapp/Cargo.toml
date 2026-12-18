@@ -12,8 +12,22 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+# The Noise cipher, AES-256-GCM (noise.rs).
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"] }
+# The fields of the QR text (identity.rs).
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
+# X25519 and the Edwards arithmetic of the signature scheme (xeddsa.rs).
+curve25519-dalek = { version = "5.1.0", default-features = false }
 # Compressed inbound frames (frame.rs); pure Rust (miniz_oxide).
 flate2 = "1.1.10"
+# The Noise key derivation, HKDF-SHA256 (noise.rs).
+hkdf = "0.13.0"
+# The HMAC of the pairing answer (adv.rs).
+hmac = "0.13.0"
+# The `buildHash` of the version string (identity.rs); not a security use.
+md-5 = "0.10.6"
+# The Noise hash, and SHA-512 inside the signature scheme (xeddsa.rs).
+sha2 = "0.11.1"
 
 [lints]
 workspace = true
