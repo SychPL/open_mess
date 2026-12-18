@@ -12,9 +12,9 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# The Noise cipher, AES-256-GCM (noise.rs).
+# The Noise cipher and the sealing of the device state, AES-256-GCM (noise.rs, state.rs).
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"] }
-# The fields of the QR text (identity.rs).
+# The fields of the QR text (identity.rs) and the wrapping key (state.rs).
 base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 # X25519 and the Edwards arithmetic of the signature scheme (xeddsa.rs).
 curve25519-dalek = { version = "5.1.0", default-features = false }
@@ -28,6 +28,11 @@ hmac = "0.13.0"
 md-5 = "0.10.6"
 # The Noise hash, and SHA-512 inside the signature scheme (xeddsa.rs).
 sha2 = "0.11.1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Keys, nonces and jitter (`wasi:random`); enters with the component glue (component.rs).
+getrandom = "0.3.4"
+wit-bindgen = "0.63"
 
 [lints]
 workspace = true

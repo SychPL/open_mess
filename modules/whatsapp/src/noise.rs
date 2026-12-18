@@ -213,7 +213,7 @@ pub struct Transport {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::xeddsa::tests::{hex, key, xorshift};
 
@@ -232,7 +232,7 @@ mod tests {
     }
 
     /// The server's side of a handshake, on the same primitives with the roles turned round.
-    struct Responder {
+    pub(crate) struct Responder {
         symmetric: Symmetric,
         cipher: Cipher,
         ephemeral: KeyPair,
@@ -240,7 +240,7 @@ mod tests {
 
     impl Responder {
         /// Reads a `ClientHello` and gives the `ServerHello` with `chain` as its payload.
-        fn answer(client_hello: &[u8], ephemeral: KeyPair, static_key: &KeyPair, chain: &[u8]) -> (Self, Vec<u8>) {
+        pub(crate) fn answer(client_hello: &[u8], ephemeral: KeyPair, static_key: &KeyPair, chain: &[u8]) -> (Self, Vec<u8>) {
             let [(2, hello)] = bytes_fields(client_hello)[..] else { panic!("client hello") };
             let [(1, client_ephemeral)] = bytes_fields(hello)[..] else { panic!("client hello fields") };
             let client_ephemeral: [u8; 32] = client_ephemeral.try_into().unwrap();
@@ -261,7 +261,7 @@ mod tests {
         }
 
         /// Reads a `ClientFinish`: the client's static key, its payload, and the server's ciphers.
-        fn finish(mut self, client_finish: &[u8]) -> Result<([u8; 32], Vec<u8>, Transport), ProtoError> {
+        pub(crate) fn finish(mut self, client_finish: &[u8]) -> Result<([u8; 32], Vec<u8>, Transport), ProtoError> {
             let [(4, finish)] = bytes_fields(client_finish)[..] else { panic!("client finish") };
             let [(1, encrypted_static), (2, encrypted_payload)] = bytes_fields(finish)[..] else { panic!("client finish fields") };
             let client_static: [u8; 32] = self.symmetric.decrypt(&mut self.cipher, encrypted_static)?.try_into().unwrap();

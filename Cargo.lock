@@ -4298,10 +4298,12 @@ dependencies = [
  "base64 0.23.1",
  "curve25519-dalek",
  "flate2",
+ "getrandom 0.3.4",
  "hkdf",
  "hmac 0.13.0",
  "md-5",
  "sha2 0.11.1",
+ "wit-bindgen 0.63.0",
 ]
 
 [[package]]

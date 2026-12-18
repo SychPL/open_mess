@@ -46,6 +46,38 @@ pub struct Node {
     pub content: Content,
 }
 
+impl Node {
+    pub fn attr(&self, key: &str) -> Option<&Attr> {
+        self.attrs.iter().find(|(name, _)| name == key).map(|(_, value)| value)
+    }
+
+    /// An attribute that is text, not a JID.
+    pub fn text(&self, key: &str) -> Option<&str> {
+        match self.attr(key)? {
+            Attr::Text(text) => Some(text),
+            Attr::Jid(_) => None,
+        }
+    }
+
+    pub fn children(&self) -> &[Node] {
+        match &self.content {
+            Content::Nodes(children) => children,
+            _ => &[],
+        }
+    }
+
+    pub fn child(&self, tag: &str) -> Option<&Node> {
+        self.children().iter().find(|child| child.tag == tag)
+    }
+
+    pub fn bytes(&self) -> Option<&[u8]> {
+        match &self.content {
+            Content::Bytes(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+}
+
 /// An attribute value. Integers are decimal strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Attr {
