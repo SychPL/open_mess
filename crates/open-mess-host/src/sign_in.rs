@@ -531,16 +531,25 @@ impl HostState {
     /// Ends a `sign-in` call: the Windows account picked in it becomes the secret of the account
     /// it signed in. A sign-in whose pick cannot be kept fails, since later calls could not get
     /// tokens.
-    pub(crate) fn signed_in(&mut self, result: Result<types::AccountInfo, types::ModuleError>) -> Result<types::AccountInfo, types::ModuleError> {
+    ///
+    /// The outer error is a success that is not taken, because the attempt was cancelled or ran
+    /// out of time: the reason, and the account the module says it signed in.
+    pub(crate) fn signed_in(
+        &mut self,
+        result: Result<types::AccountInfo, types::ModuleError>,
+    ) -> Result<Result<types::AccountInfo, types::ModuleError>, (&'static str, types::AccountInfo)> {
         let mut attempt = std::mem::take(&mut self.attempt);
         if attempt.binary
             && let Some(why) = attempt.check(&self.deadline)
         {
             self.pick = None;
-            return Err(types::ModuleError::Platform(why.to_string()));
+            return match result {
+                Ok(info) => Err((why, info)),
+                Err(_) => Ok(Err(types::ModuleError::Platform(why.to_string()))),
+            };
         }
         attempt.code_done(&self.deadline);
-        let (Ok(info), Some(picked)) = (&result, self.pick.take()) else { return result };
+        let (Ok(info), Some(picked)) = (&result, self.pick.take()) else { return Ok(result) };
         let keep = |state: &mut HostState| {
             let store = state.secret_store()?;
             let module = state.env.name.clone();
@@ -548,8 +557,8 @@ impl HostState {
             remember(&*store, storage, &module, &info.id, &picked)
         };
         match keep(self) {
-            Ok(()) => result,
-            Err(why) => Err(types::ModuleError::Platform(format!("cannot keep the Windows account: {why}"))),
+            Ok(()) => Ok(result),
+            Err(why) => Ok(Err(types::ModuleError::Platform(format!("cannot keep the Windows account: {why}")))),
         }
     }
 }

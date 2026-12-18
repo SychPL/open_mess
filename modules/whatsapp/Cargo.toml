@@ -1,0 +1,38 @@
+[package]
+name = "open-mess-whatsapp"
+description = "The WhatsApp platform module of open_mess (WebAssembly component)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# cdylib: the wasm32-wasip2 component the core loads; rlib: native tests.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The Noise cipher and the sealing of the device state, AES-256-GCM (noise.rs, state.rs).
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"] }
+# The fields of the QR text (identity.rs) and the wrapping key (state.rs).
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
+# X25519 and the Edwards arithmetic of the signature scheme (xeddsa.rs).
+curve25519-dalek = { version = "5.1.0", default-features = false }
+# Compressed inbound frames (frame.rs); pure Rust (miniz_oxide).
+flate2 = "1.1.10"
+# The Noise key derivation, HKDF-SHA256 (noise.rs).
+hkdf = "0.13.0"
+# The HMAC of the pairing answer (adv.rs).
+hmac = "0.13.0"
+# The `buildHash` of the version string (identity.rs); not a security use.
+md-5 = "0.10.6"
+# The Noise hash, and SHA-512 inside the signature scheme (xeddsa.rs).
+sha2 = "0.11.1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Keys, nonces and jitter (`wasi:random`); enters with the component glue (component.rs).
+getrandom = "0.3.4"
+wit-bindgen = "0.63"
+
+[lints]
+workspace = true

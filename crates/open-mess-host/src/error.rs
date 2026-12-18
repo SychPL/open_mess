@@ -1,5 +1,7 @@
 //! Errors a module call can end with.
 
+use crate::runtime::AccountInfo;
+
 /// Why the host could not load or run a module call.
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
@@ -15,6 +17,12 @@ pub enum HostError {
     /// The module ran and returned an error of its own.
     #[error(transparent)]
     Module(ModuleError),
+    /// A sign-in the module reported as done after it was cancelled or ran out of time: the
+    /// success is not taken, and the account is named so that the caller can clean up what the
+    /// module kept for it (spec 2026-12-17-whatsapp-sign-in, 8). Reads like the module's error
+    /// it stands for.
+    #[error("platform error: {why}")]
+    SignInDiscarded { why: String, account: AccountInfo },
     /// The module is no longer running (disabled after repeated crashes, or shut down).
     #[error("module is not running")]
     Closed,

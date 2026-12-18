@@ -570,6 +570,57 @@ async fn closing_the_window_before_any_prompt_fails_the_sign_in() {
     assert!(echo.call("binary", "ended", "{}").await.is_ok());
 }
 
+/// A sign-in the module finished after the user gave up: the host does not take the success, but
+/// the module holds a session (spec 2026-12-17-whatsapp-sign-in, 8).
+async fn cancelled_sign_in_that_the_module_finished(state: &Arc<UiState>, window: u64) -> String {
+    state.sign_ins.window_opened(window, None);
+    let active = commands::sign_in_begin(state, "test-echo").unwrap();
+    state.sign_ins.window_closed(window);
+    let failed = commands::sign_in_run(state, "test-echo", None).await.unwrap_err();
+    drop(active);
+    assert!(failed.contains("sign-in cancelled"), "{failed}");
+    failed
+}
+
+async fn signed_out(d: &Daemon) -> serde_json::Value {
+    let echo = d.accounts.modules().handle("test-echo").unwrap();
+    let records: serde_json::Value = serde_json::from_str(&echo.call("x", "ended", "{}").await.unwrap()).unwrap();
+    records.get("signed-out").cloned().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_discarded_sign_in_of_a_new_account_is_signed_out() {
+    let d = daemon(&[ECHO]).await;
+    let state = state(&d);
+    sign_in_over_a_binary_socket(&d).await;
+    // A secret as the module would have kept it during that sign-in: the credential, and its name
+    // in the module's storage.
+    let secret = d.credentials.build("open_mess/module/test-echo", "binary/refresh", None).unwrap();
+    secret.set_password("token").unwrap();
+    let names = rusqlite::Connection::open(d.dir.path().join("modules").join("test-echo.sqlite3")).unwrap();
+    names.execute_batch("CREATE TABLE IF NOT EXISTS secrets (account TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY (account, key))").unwrap();
+    names.execute("INSERT INTO secrets (account, key) VALUES ('binary', 'refresh')", []).unwrap();
+    let failed = cancelled_sign_in_that_the_module_finished(&state, 1).await;
+    assert!(!failed.contains("test-echo:binary"), "{failed}");
+    assert!(listed(&state).is_empty());
+    assert_eq!(signed_out(&d).await, serde_json::json!(["binary"]));
+    assert!(matches!(secret.get_password(), Err(keyring_core::Error::NoEntry)));
+}
+
+#[tokio::test]
+async fn a_discarded_sign_in_of_an_account_open_mess_has_keeps_it() {
+    let d = daemon(&[ECHO]).await;
+    let state = state(&d);
+    sign_in_over_a_binary_socket(&d).await;
+    d.accounts.sign_in("test-echo", None).await.unwrap();
+    d.accounts.set_state("test-echo", "binary", SessionState::AuthRequired).unwrap();
+    let failed = cancelled_sign_in_that_the_module_finished(&state, 1).await;
+    // The module's new session is that account's: it is online, and the user is told.
+    assert!(failed.ends_with("(zalogowano ponownie konto test-echo:binary)"), "{failed}");
+    assert_eq!(listed(&state), [("test-echo:binary".to_string(), "online".to_string())]);
+    assert_eq!(signed_out(&d).await, serde_json::Value::Null);
+}
+
 /// The user's Cancel in the window ends the sign-in also when the module's call shows no prompt
 /// any more by the time it looks.
 #[tokio::test]

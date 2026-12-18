@@ -277,12 +277,17 @@ impl Accounts {
             Some(flag) => handle.sign_in_with_cancel(flag).await,
             None => handle.sign_in().await,
         };
-        let info = result.map_err(|err| {
-            Error::Account(match lang {
-                Lang::Pl => format!("logowanie nie powiodło się: {err}"),
-                Lang::En => format!("sign-in failed: {err}"),
-            })
-        })?;
+        let failed = |err: &dyn std::fmt::Display| match lang {
+            Lang::Pl => format!("logowanie nie powiodło się: {err}"),
+            Lang::En => format!("sign-in failed: {err}"),
+        };
+        // A success the host did not take (cancelled, or out of time) still left the module with
+        // a session and secrets: the account gets the clean-up below, under the failure's text.
+        let (info, discarded) = match result {
+            Ok(info) => (info, None),
+            Err(HostError::SignInDiscarded { why, account }) => (account, Some(failed(&ModuleError::Platform(why)))),
+            Err(err) => return Err(Error::Account(failed(&err))),
+        };
         let removed = |id: &str| match lang {
             Lang::Pl => format!("konto {id} usunięto w trakcie logowania"),
             Lang::En => format!("account {id} was removed during the sign-in"),
@@ -292,7 +297,10 @@ impl Accounts {
         // the account signed in again may have been removed.
         // An account signed in again is only updated, never inserted: one removed meanwhile does
         // not come back.
-        let refusal = if !self.modules.handle(module).is_some_and(|current| current.same(&handle)) {
+        let current = self.modules.handle(module).is_some_and(|current| current.same(&handle));
+        let refusal = if let Some(text) = &discarded {
+            text.clone()
+        } else if !current {
             match lang {
                 Lang::Pl => format!("moduł {module} wyłączono albo podmieniono w trakcie logowania"),
                 Lang::En => format!("module {module} was turned off or replaced during the sign-in"),
@@ -318,11 +326,12 @@ impl Accounts {
         match self.get(&format!("{module}:{}", info.id))? {
             // Another account open_mess has: the module now holds its session, so it is online.
             Some(other) if other.state != REMOVING => {
-                if refusal == other_account {
-                    self.renew(&other.id, &info.display_name)?;
+                // A module turned off or replaced meanwhile holds no session of it.
+                // Not renewed: its removal began meanwhile, and says so itself.
+                if (refusal == other_account || (discarded.is_some() && current)) && self.renew(&other.id, &info.display_name)? {
                     return Err(Error::Account(match lang {
-                        Lang::Pl => format!("{other_account} (zalogowano ponownie konto {})", other.id),
-                        Lang::En => format!("{other_account} (signed in account {} again)", other.id),
+                        Lang::Pl => format!("{refusal} (zalogowano ponownie konto {})", other.id),
+                        Lang::En => format!("{refusal} (signed in account {} again)", other.id),
                     }));
                 }
             }
@@ -605,6 +614,7 @@ fn error_kind(err: &HostError) -> &'static str {
         HostError::Timeout => "timeout",
         HostError::Crashed(_) => "crashed",
         HostError::Closed => "closed",
+        HostError::SignInDiscarded { .. } => "discarded",
         HostError::Module(ModuleError::Platform(_)) => "platform",
         HostError::Module(ModuleError::Incompatible(_)) => "incompatible",
         HostError::Module(_) => "module",

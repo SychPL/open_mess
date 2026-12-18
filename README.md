@@ -101,6 +101,31 @@ Whisper (large-v3-turbo) on the CPU. It is off until you turn it on in the confi
   nothing to them. Recording calls may be against your organisation's policies or the law where you
   are; that decision is yours.
 
+## WhatsApp (linking only, so far)
+
+The WhatsApp module links open_mess to your account as one more linked device, the way WhatsApp
+Web does: you scan a QR code in the configuration window with your phone (Settings, Linked
+devices). The protocol code is open_mess's own. The design is
+[`.specs/2026-12-17-whatsapp-sign-in.md`](.specs/2026-12-17-whatsapp-sign-in.md).
+
+- **What works**: linking by QR code, staying connected, coming back after a restart, and
+  removing the device. Messages do not: every tool answers "WhatsApp messages are not supported
+  yet" for a WhatsApp account. While linked, open_mess sends nothing to your contacts: no
+  messages, no read receipts, no "online".
+- **One account**: one WhatsApp account at a time. Linking another one is refused until you remove
+  the first.
+- **The risk is yours**: open_mess is not an official WhatsApp client, and using one may be against
+  WhatsApp's terms. WhatsApp may unlink the device, or restrict or ban the account, and that cannot
+  be undone from here. Do not link an account you cannot afford to lose.
+- **Removing the device**: removing the account in the configuration window also removes the
+  device from your WhatsApp account, and deletes its keys from this computer.
+- **When to remove it on the phone yourself**: if you remove the account while the computer is
+  offline, while the module is turned off, or WhatsApp does not answer in time, the keys are
+  deleted here but the device may stay on the list. After removing the account that way, open
+  Linked devices on the phone and remove the open_mess device there if it is still listed. The same
+  goes for a linking that was interrupted right after the phone accepted it: open_mess removes such
+  a device the next time you link, and until then it stays on the phone's list.
+
 ## Roadmap
 
 1. **Messages**: core, CLI, MCP, configuration window, triggers, the Teams module. Then Discord
