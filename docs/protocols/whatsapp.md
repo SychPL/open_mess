@@ -426,8 +426,9 @@ taken from one and the same build.
   ("Live results" 2 and 5).
 - **CONFIRMED** no subprotocol, `binaryType = "arraybuffer"`. An optional query
   `?ED=<base64url>` carries stored edge routing info; a new device has none.
-- **UNCONFIRMED** whether the server requires `Origin: https://web.whatsapp.com` or a browser
-  `User-Agent` on the upgrade.
+- **CONFIRMED live** ("Live results" 6) the upgrade is accepted with
+  `Origin: https://web.whatsapp.com` and no browser `User-Agent`. Whether `Origin` itself is
+  required was not tried.
 - **CONFIRMED** connection header, sent once before the first frame in the same WebSocket
   message: `57 41 06 03` (`"WA"`, protocol 6, dictionary version 3; `WAWebOpenChatSocket`,
   `WAWapDict.DICT_VERSION`). With stored routing info it is preceded by `"ED" 00 01`, a
@@ -492,8 +493,9 @@ taken from one and the same build.
   `device = 18`, `lc = 24` (login counter), `connectAttemptCount = 16`, `pushName = 7` when
   known, `passive`, `pull = true`; for a LID login also `product = 20` WHATSAPP_LID, with a
   fallback to the phone-number identity when the server refuses it.
-- **UNCONFIRMED** which `userAgent` and `DeviceProps` values the server accepts from a
-  client that is not a browser, and whether it refuses a revision that is not current (the
+- **CONFIRMED live** ("Live results" 6) the server accepts the module's `userAgent` and
+  `DeviceProps`, and the phone lists the device under the name in `DeviceProps.os`.
+  **UNCONFIRMED** whether it refuses a revision that is not current (the
   client has a `client_expiration` notice and a 5xx stream error path).
 
 ### Node encoding
@@ -570,8 +572,9 @@ taken from one and the same build.
   connection, marks the device registered, clears the ADV secret and starts a new connection
   with the login payload. The client has no timer that reconnects when 515 never comes.
   Code 516 means "log out and start over".
-- **UNCONFIRMED** that the server always sends 515, how soon, and whether a client that
-  closes right after its answer is still registered.
+- **CONFIRMED live** ("Live results" 6) in one pairing the server sent `stream:error` 515
+  653 ms after `pair-device-sign`, and the login that followed was accepted. **UNCONFIRMED**
+  that it always does.
 
 ### State and traffic around the first login
 
@@ -749,7 +752,8 @@ adds 1. The client's `ClientHello` has only `ephemeral` and its `ClientFinish` o
 and `payload`. With the name as the first `h`, the hash, key derivation, IV and split are
 those of the Noise specification, so its public test vectors apply to them. Two things here
 are taken from that specification and RFC 5116 and were not read in the client itself
-(**UNCONFIRMED** until the first live handshake): that the counter goes up by one per
+(**CONFIRMED live**, "Live results" 6: the handshake and every later frame of a session
+decrypt): that the counter goes up by one per
 operation (read: its reset and the IV layout), and that an encrypted field is the ciphertext
 followed by the 16-byte tag.
 
@@ -984,3 +988,28 @@ from the transcript. Item 5 uses the original second-run reports.
    - The QUIC streams offered `h3` for `web.whatsapp.com`, `static.whatsapp.net` and
      `www.whatsapp.com`. The summary matched UDP by local port and lists no process name
      for those streams. No TCP 5222 connection was observed in this run.
+
+6. **First linked-device session of the open_mess module** (2026-12-18, the owner's personal
+   account, the owner present; module build of client revision `2.3000.1059559109`). Recorded
+   from the module's log, which carries fixed texts, codes, counts and times only.
+   - The WebSocket upgrade to `wss://web.whatsapp.com/ws/chat` with the `Origin` header alone
+     was accepted. The `ServerHello` frame was 347 bytes; the certificate chain verified under
+     the pinned root, and the handshake finished with message 1 hashing only the ephemeral
+     key.
+   - `pair-device` with six refs arrived 418 ms after the socket opened. `pair-success` came
+     22 s after the first code was shown (the scan). The server answered `pair-device-sign`
+     with `stream:error` 515 after 653 ms. The login with the new keys was accepted, and so was
+     every later login by LID; no phone-number retry was needed.
+   - The phone lists the device under the `DeviceProps.os` value.
+   - A session that stays passive, uploads no pre-keys and acknowledges nothing: over 37
+     minutes the connection ended ten times without a `stream:error` or a `failure`, after
+     48 s to 5.3 min each, and every new login was accepted at once. On each connection the
+     server sent two `ib` stanzas and no `message`, `receipt`, `notification`, `call`,
+     `presence` or `chatstate` at all: the phone's history never reached the device. What ends
+     the connections (the server, or a ping without an answer) was not logged in that build.
+   - No inbound frame was compressed in that time, so the format the server uses is still
+     unobserved.
+   - After the daemon was killed and started again the stored device logged in within a
+     second.
+   - Sign-out and removal from the phone were not run: the owner keeps the device linked for
+     the next milestone.

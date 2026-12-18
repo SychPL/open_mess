@@ -180,6 +180,15 @@ pub(crate) struct Conn {
     /// When the request that is still unanswered was sent.
     asked_at: Option<u64>,
     dropped: [u64; 9],
+    /// Compressed frames logged so far.
+    packed: u8,
+}
+
+/// Logs where the server's bytes were refused: the stage and the error's fixed text.
+fn refused(host: &mut impl Host, stage: &'static str, error: ProtoError) -> Lost {
+    let (ProtoError::Malformed(why) | ProtoError::TooLarge(why) | ProtoError::Refused(why)) = error;
+    host::log_why(host, WARN, stage, why);
+    Lost::Refused
 }
 
 impl Conn {
@@ -189,10 +198,16 @@ impl Conn {
         let (ephemeral, [a, b, c, d]) = host::random::<32>(host).zip(host::random::<4>(host)).ok_or(Lost::Gone)?;
         let (handshake, hello) = Handshake::start(KeyPair::new(ephemeral));
         let first = frame::encode_first(&hello)?;
-        let socket = host.open(URL, &[ORIGIN])?;
+        let socket = match host.open(URL, &[ORIGIN]) {
+            Ok(socket) => socket,
+            Err(error) => {
+                host::log(host, WARN, "socket not opened; kind", &[error as u64]);
+                return Err(error.into());
+            }
+        };
         let stage = Stage::Hello(Box::new(Hello { handshake, root: *root, static_key: static_key.clone(), payload }));
         let ids = (u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d]), 0);
-        let mut conn = Conn { socket, stage, buffer: frame::Reassembler::new(), ids, ping_at: 0, asked_at: None, dropped: [0; 9] };
+        let mut conn = Conn { socket, stage, buffer: frame::Reassembler::new(), ids, ping_at: 0, asked_at: None, dropped: [0; 9], packed: 0 };
         conn.heard(host);
         match host.send(socket, &first) {
             Ok(()) => Ok(conn),
@@ -240,7 +255,10 @@ impl Conn {
     pub(crate) fn keepalive(&mut self, host: &mut impl Host) -> Result<(), Lost> {
         let now = host.now_ms();
         match self.asked_at {
-            Some(asked) if now.saturating_sub(asked) >= DEAD_MS => Err(Lost::Gone),
+            Some(asked) if now.saturating_sub(asked) >= DEAD_MS => {
+                host::log(host, INFO, "no answer to the ping", &[]);
+                Err(Lost::Gone)
+            }
             None if now >= self.ping_at && matches!(self.stage, Stage::Open(_)) => {
                 let id = self.next_id();
                 self.send(host, Outbound::Ping { id: &id })?;
@@ -273,14 +291,27 @@ impl Conn {
             };
             match std::mem::replace(&mut self.stage, Stage::Ended) {
                 Stage::Hello(hello) => {
-                    let (finish, transport) = hello.handshake.server_hello(&frame, &hello.root)?.finish(&hello.static_key, &hello.payload)?;
+                    let verified = hello.handshake.server_hello(&frame, &hello.root).map_err(|error| refused(host, "server hello refused", error))?;
+                    let (finish, transport) =
+                        verified.finish(&hello.static_key, &hello.payload).map_err(|error| refused(host, "handshake not finished", error))?;
                     host.send(self.socket, &frame::encode(&finish)?)?;
+                    host::log(host, INFO, "handshake finished; server hello bytes", &[frame.len() as u64]);
                     self.stage = Stage::Open(Box::new(transport));
                 }
                 Stage::Open(mut transport) => {
-                    let plain = transport.receive.decrypt(&frame)?;
+                    let plain = transport.receive.decrypt(&frame).map_err(|error| refused(host, "frame not decrypted", error))?;
                     self.stage = Stage::Open(transport);
-                    let node = node::decode(&frame::unpack(&plain)?)?;
+                    if let [flag, first, second, ..] = *plain
+                        && flag & 2 != 0
+                        && self.packed < 3
+                    {
+                        self.packed += 1;
+                        // 0 gzip, 1 zlib, 2 raw deflate.
+                        let format = if (first, second) == (0x1F, 0x8B) { 0 } else { 1 + u64::from(first & 0x0F != 8) };
+                        host::log(host, INFO, "compressed frame; format", &[format]);
+                    }
+                    let unpacked = frame::unpack(&plain).map_err(|error| refused(host, "frame not unpacked", error))?;
+                    let node = node::decode(&unpacked).map_err(|error| refused(host, "stanza not decoded", error))?;
                     if let Some(node) = self.sort(host, node)? {
                         return Ok(Some(node));
                     }
@@ -549,7 +580,8 @@ impl Session {
                 self.down(host, ending.end);
                 Seen::Down(ending.end)
             }
-            Progress::Down(Down::Lost(_)) => {
+            Progress::Down(Down::Lost(lost)) => {
+                host::log(host, INFO, "the connection was lost; kind", &[lost as u64]);
                 self.down(host, End::Temporary);
                 Seen::Down(End::Temporary)
             }

@@ -5,11 +5,11 @@
 //! only then promotes it. It uses only sockets it opens itself, and the host discards them all
 //! when it returns.
 
-use crate::host::{self, Host};
+use crate::host::{self, Host, INFO, WARN};
 use crate::identity::{self, Registration};
 use crate::node::{Attr, Domain, Jid, Node};
 use crate::proto::{Reader, Value};
-use crate::session::{Conn, Down, End, Ending, Failure, Login, Lost, Module, Outbound, Polled, Progress, Session};
+use crate::session::{self, Conn, Down, End, Failure, Login, Lost, Module, Outbound, Polled, Progress, Session};
 use crate::state::{self, Device, DeviceId};
 use crate::xeddsa::KeyPair;
 use crate::{ProtoError, adv};
@@ -202,6 +202,7 @@ impl Module {
             Err(lost) => return before_qr(lost),
         };
         // Step 4.
+        let opened = host.now_ms();
         let (id, refs) = loop {
             let polled = if host.now_ms() >= deadline { Err(Lost::Gone) } else { conn.poll(host, 100) };
             match polled {
@@ -211,16 +212,26 @@ impl Module {
                     }
                 }
                 Ok(Polled::Idle | Polled::Busy) => {}
-                Ok(Polled::Stanza(_)) => {
+                Ok(Polled::Stanza(node)) => {
+                    host::log(
+                        host,
+                        WARN,
+                        "the server ended the connection before a code; failure, code",
+                        &[u64::from(node.tag == "failure"), session::ending(&node).code],
+                    );
                     conn.close(host);
                     return Shown::NoQr;
                 }
                 Err(lost) => {
+                    let ms = host.now_ms().saturating_sub(opened);
+                    host::log(host, WARN, "no code: connection lost; kind, ms", &[lost as u64, ms]);
                     conn.close(host);
                     return before_qr(lost);
                 }
             }
         };
+        let ms = host.now_ms().saturating_sub(opened);
+        host::log(host, INFO, "pair-device received; refs, ms", &[refs.len() as u64, ms]);
         let secret = host::random::<32>(host);
         let answered = conn.send(host, Outbound::Result { id: &id });
         let (Some(secret), Ok(())) = (secret, answered) else {
@@ -246,6 +257,7 @@ impl Module {
             match conn.keepalive(host).and_then(|()| conn.poll(host, 100)) {
                 Ok(Polled::Stanza(node)) if node.tag == "iq" => {
                     if request(&node, "pair-success").is_some() {
+                        host::log(host, INFO, "pair-success received", &[]);
                         return Shown::Scanned(Box::new(conn), node, secret);
                     }
                 }
@@ -268,6 +280,7 @@ impl Module {
         };
         // A missing field or a bad length ends the pairing with no answer, as in the client.
         let Some(success) = pair_success(node) else {
+            host::log(host, WARN, "pair-success not readable", &[]);
             return fail(host, conn, BAD_ANSWER);
         };
         let Some(random) = host::random(host) else {
@@ -277,11 +290,15 @@ impl Module {
         let signed = match adv::sign(&success.device_identity, secret, false, &keys.identity, &random) {
             Ok(signed) => signed,
             // A wrong HMAC or account signature, and only those, get the client's error answer.
-            Err(ProtoError::Refused(_)) => {
+            Err(ProtoError::Refused(why)) => {
+                host::log(host, WARN, why, &[]);
                 conn.send(host, Outbound::NotAuthorized { id: &success.id }).ok();
                 return fail(host, conn, WRONG_CODE);
             }
-            Err(_) => return fail(host, conn, BAD_ANSWER),
+            Err(ProtoError::Malformed(why) | ProtoError::TooLarge(why)) => {
+                host::log(host, WARN, why, &[]);
+                return fail(host, conn, BAD_ANSWER);
+            }
         };
         if success.props.as_deref().is_some_and(|props| !migrated(props)) {
             return fail(host, conn, BAD_ANSWER);
@@ -325,15 +342,27 @@ impl Module {
             Err(_) => return Err(Failure::Platform(NOT_CONFIRMED)),
         }
         // Step 8: `stream:error` 515 or the connection's end, neither of which proves anything.
-        let until = host.now_ms() + RESTART_MS;
+        let signed_at = host.now_ms();
+        let until = signed_at + RESTART_MS;
+        // 0 nothing in time, 1 a stream error (with its code), 2 the connection's end.
+        let mut restart = [0, 0];
         while host.now_ms() < until {
             match conn.poll(host, 100) {
-                Ok(Polled::Stanza(node)) if node.tag == "stream:error" => break,
+                Ok(Polled::Stanza(node)) if node.tag == "stream:error" => {
+                    restart = [1, session::ending(&node).code];
+                    break;
+                }
                 Ok(_) => {}
                 Err(Lost::Halt) => return Err(Failure::Platform(CANCELLED)),
-                Err(_) => break,
+                Err(_) => {
+                    restart = [2, 0];
+                    break;
+                }
             }
         }
+        let [how, code] = restart;
+        let ms = host.now_ms().saturating_sub(signed_at);
+        host::log(host, INFO, "after pair-device-sign; how, code, ms", &[how, code, ms]);
         conn.close(host);
         // The proof: a login with the new keys.
         let mut login = Login::new(device.clone());
@@ -346,8 +375,17 @@ impl Module {
                 Progress::Waiting | Progress::Moved | Progress::Iq(_) => {}
                 // The phone-number retry is a second login with 20 s of its own.
                 Progress::Retry => login.started = None,
-                Progress::Down(Down::Ended(Ending { end: End::Removed, .. })) => break Some(false),
-                Progress::Down(_) => break None,
+                Progress::Down(Down::Ended(ending)) => {
+                    host::log(host, WARN, "the proving login was ended; code", &[ending.code]);
+                    if ending.end == End::Removed {
+                        break Some(false);
+                    }
+                    break None;
+                }
+                Progress::Down(Down::Lost(lost)) => {
+                    host::log(host, WARN, "the proving login was lost; kind", &[lost as u64]);
+                    break None;
+                }
             }
         };
         login.close(host);

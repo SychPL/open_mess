@@ -44,7 +44,7 @@ pub trait Host {
     fn set_timer(&mut self, id: u32, after_ms: u32);
     /// `host.session`.
     fn session(&mut self, account: &str, state: SessionState);
-    /// `host.log`; only `log` below calls it.
+    /// `host.log`; only `log` and `log_why` below call it.
     fn log(&mut self, level: u8, line: &str);
     /// A clock that only goes forward, in milliseconds from any start.
     fn now_ms(&mut self) -> u64;
@@ -65,6 +65,11 @@ pub fn log(host: &mut impl Host, level: u8, text: &'static str, numbers: &[u64])
     } else {
         host.log(level, &format!("{text}: {numbers:?}"));
     }
+}
+
+/// A fixed text with a second fixed text: the place and a `ProtoError`'s reason.
+pub fn log_why(host: &mut impl Host, level: u8, text: &'static str, why: &'static str) {
+    host.log(level, &format!("{text}: {why}"));
 }
 
 /// `N` random bytes, or `None` when the random source failed.
