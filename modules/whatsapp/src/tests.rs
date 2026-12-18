@@ -146,6 +146,9 @@ struct Server {
     chatty: bool,
     /// The pairing connection is closed at this time.
     drop_pairing_at: Option<u64>,
+    /// After a removal request its socket never falls silent: a stanza for every poll.
+    flood_after_removal: bool,
+    flood: Option<u32>,
     /// Records.
     seen: Vec<Seen>,
     stanzas: Vec<(u32, Node)>,
@@ -170,6 +173,8 @@ impl Server {
             deaf: false,
             chatty: false,
             drop_pairing_at: None,
+            flood_after_removal: false,
+            flood: None,
             seen: Vec::new(),
             stanzas: Vec::new(),
             removed: Vec::new(),
@@ -302,6 +307,9 @@ impl Server {
             if self.chatty {
                 self.chatter(socket);
             }
+            if self.flood_after_removal {
+                self.flood = Some(socket);
+            }
         }
     }
 
@@ -396,6 +404,9 @@ impl Peer for Server {
         {
             self.scanned = true;
             self.pair_success(socket, scan, shown);
+        }
+        if self.flood == Some(socket) && self.wires[&socket].outbox.is_empty() && !self.wires[&socket].closed {
+            self.chatter(socket);
         }
         let wire = self.wires.get_mut(&socket).unwrap();
         match wire.outbox.pop_front() {
@@ -889,6 +900,55 @@ fn a_removal_that_is_refused_or_unanswered_is_tried_three_times() {
     assert_eq!(at.len(), 3);
     assert!(at[1] - at[0] >= 60 && at[2] - at[1] >= 60, "{at:?}");
     world.logs_are_clean();
+}
+
+#[test]
+fn other_traffic_does_not_stretch_the_time_a_removal_has() {
+    let mut world = linked();
+    world.sign_in().unwrap();
+    world.host.peer.removals = [Reply::Silent].into();
+    world.host.peer.flood_after_removal = true;
+    world.run(10);
+    // The request went out once, no answer came in 3 s, and the stanzas that kept arriving did
+    // not keep the attempt open.
+    assert_eq!((world.host.peer.removed.len(), world.registry().owed[0].attempts), (1, 1));
+}
+
+#[test]
+fn a_timeout_on_the_sessions_socket_ends_the_ticks_network_part() {
+    let mut world = linked();
+    // A second device: the first one is owed, and the new session is not connected yet.
+    world.sign_in().unwrap();
+    assert_eq!(world.devices(), (Some(2), vec![1]));
+    let sends = world.count(|event| matches!(event, Event::Send(_)));
+    world.host.net_error = NetError::Timeout;
+    // The `ClientHello` still goes out; the `ClientFinish` meets the timeout.
+    world.host.net_fails_when = Some(Box::new(move |events| events.iter().filter(|event| matches!(event, Event::Send(_))).count() > sends + 1));
+    // The first tick opens the session's socket, the second one meets the timeout.
+    world.tick();
+    let opens = world.opens();
+    world.tick();
+    // The owed device was not tried in that call: no socket was opened for it and no attempt used.
+    assert_eq!((world.opens(), world.registry().owed[0].attempts), (opens, 0));
+}
+
+#[test]
+fn a_removal_that_could_not_be_stored_is_stored_on_a_later_tick() {
+    let mut world = linked();
+    let socket = world.host.peer.seen.last().unwrap().socket;
+    world.host.storage_fails = true;
+    world.host.peer.stream_error(socket, None, Some("device_removed"));
+    world.tick();
+    assert_eq!(world.sessions().last(), Some(&SessionState::AuthRequired));
+    assert!(!state::load_device(&mut world.host, ACCOUNT, 1).unwrap().revoked);
+    // The store works again: the next tick writes what the server said.
+    world.host.storage_fails = false;
+    world.tick();
+    assert!(state::load_device(&mut world.host, ACCOUNT, 1).unwrap().revoked);
+    let opens = world.opens();
+    world.restart();
+    assert!(matches!(world.restore(ACCOUNT), Err(Failure::AuthRequired(_))));
+    assert_eq!(world.opens(), opens);
 }
 
 // T6: the state across crashes and the owed list.

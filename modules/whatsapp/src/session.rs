@@ -530,16 +530,36 @@ pub(crate) struct Session {
     next_at: u64,
     failures: usize,
     reported: Option<SessionState>,
+    /// The removal was seen but the device could not be stored with it: stored again on a tick.
+    unsaved: bool,
+    /// The host stopped this call's socket I/O (a `blocked` or a `timeout`): the timer touches
+    /// no other socket in the same call.
+    halted: bool,
 }
 
 impl Session {
     pub(crate) fn new(account: String, generation: u64, device: Device) -> Session {
-        Session { account, generation, login: Login::new(device), stopped: false, next_at: 0, failures: 0, reported: None }
+        Session {
+            account,
+            generation,
+            login: Login::new(device),
+            stopped: false,
+            next_at: 0,
+            failures: 0,
+            reported: None,
+            unsaved: false,
+            halted: false,
+        }
     }
 
     /// Whether the timer has anything to do for it.
     fn alive(&self) -> bool {
         !self.stopped && !self.login.device.revoked
+    }
+
+    /// Whether a tick still has something to store or to try.
+    fn pending(&self) -> bool {
+        self.alive() || self.unsaved
     }
 
     fn report(&mut self, host: &mut impl Host, state: SessionState) {
@@ -582,6 +602,7 @@ impl Session {
             }
             Progress::Down(Down::Lost(lost)) => {
                 host::log(host, INFO, "the connection was lost; kind", &[lost as u64]);
+                self.halted = lost == Lost::Halt;
                 self.down(host, End::Temporary);
                 Seen::Down(End::Temporary)
             }
@@ -593,7 +614,7 @@ impl Session {
         match end {
             End::Removed => {
                 self.login.device.revoked = true;
-                state::save_device(host, &self.account, self.generation, &self.login.device);
+                self.unsaved = !state::save_device(host, &self.account, self.generation, &self.login.device);
                 host::log(host, WARN, "the device was removed from the account", &[]);
                 self.report(host, SessionState::AuthRequired);
                 return;
@@ -618,6 +639,9 @@ impl Session {
 
     /// A timer tick's share: receive, or begin the next attempt. True when it opened a socket.
     fn tick(&mut self, host: &mut impl Host, root: &[u8; 32], logins: &mut u32) -> bool {
+        if self.unsaved {
+            self.unsaved = !state::save_device(host, &self.account, self.generation, &self.login.device);
+        }
         if self.login.connected() {
             let from = host.now_ms();
             for _ in 0..TICK_MESSAGES {
@@ -630,7 +654,9 @@ impl Session {
         if !self.alive() || host.now_ms() < self.next_at {
             return false;
         }
-        self.begin(host, root, *logins).ok();
+        if self.begin(host, root, *logins) == Err(Lost::Halt) {
+            self.halted = true;
+        }
         true
     }
 }
@@ -742,7 +768,7 @@ impl Module {
 
     /// The session timer runs while a session or an owed removal exists (spec 10).
     pub(crate) fn rearm(&mut self, host: &mut impl Host) {
-        if self.session.as_ref().is_some_and(Session::alive) || !self.registry.owed.is_empty() || !self.stale.is_empty() {
+        if self.session.as_ref().is_some_and(Session::pending) || !self.registry.owed.is_empty() || !self.stale.is_empty() {
             host.set_timer(TIMER, TICK_MS);
         }
     }
@@ -813,7 +839,8 @@ impl Module {
         }
         // At most one socket open a tick: it is the only step that can take seconds.
         let opened = self.session.as_mut().is_some_and(|session| session.tick(host, &self.root, &mut self.logins));
-        if !self.session.as_ref().is_some_and(|session| session.login.connecting()) {
+        let halted = self.session.as_mut().is_some_and(|session| std::mem::take(&mut session.halted));
+        if !halted && !self.session.as_ref().is_some_and(|session| session.login.connecting()) {
             self.owed(host, !opened);
         }
         self.rearm(host);
@@ -885,7 +912,7 @@ impl Module {
                     }
                     owing.sent = Some((id, host.now_ms()));
                 }
-                (Progress::Iq(node), Some((id, _))) => match answer(&node, id) {
+                (Progress::Iq(node), Some((id, sent))) => match answer(&node, id) {
                     // Only an `iq result` counts as removed (R11).
                     Some(true) => {
                         owing.login.close(host);
@@ -893,12 +920,14 @@ impl Module {
                         return self.registry.forget(host, &account, generation);
                     }
                     Some(false) => return self.failed(host, &account, generation),
+                    None if host.now_ms().saturating_sub(*sent) >= REMOVAL_ANSWER_MS => return self.failed(host, &account, generation),
                     None => {}
                 },
-                (Progress::Moved | Progress::Iq(_), _) => {}
-                (Progress::Waiting, Some((_, sent))) if host.now_ms().saturating_sub(*sent) >= REMOVAL_ANSWER_MS => {
+                // Other traffic does not stretch the time the answer has.
+                (Progress::Moved | Progress::Waiting, Some((_, sent))) if host.now_ms().saturating_sub(*sent) >= REMOVAL_ANSWER_MS => {
                     return self.failed(host, &account, generation);
                 }
+                (Progress::Moved | Progress::Iq(_), _) => {}
                 (Progress::Waiting, _) => return,
                 // The next tick opens the phone-number login; a new attempt is due at once and
                 // is not a failed one.

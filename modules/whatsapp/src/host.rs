@@ -132,6 +132,8 @@ pub(crate) mod fake {
         /// Writes left before the process "dies": later writes are lost and every socket
         /// operation fails.
         pub writes_left: Option<usize>,
+        /// `storage.set` fails while the rest of the host works.
+        pub storage_fails: bool,
         /// From when this holds every socket operation answers `net_error`, for good.
         pub net_fails_when: Option<Trigger>,
         pub net_error: NetError,
@@ -164,6 +166,7 @@ pub(crate) mod fake {
                 storage_unreadable: false,
                 secrets_unreadable: false,
                 writes_left: None,
+                storage_fails: false,
                 net_fails_when: None,
                 net_error: NetError::Blocked,
                 open_errors: Default::default(),
@@ -281,7 +284,7 @@ pub(crate) mod fake {
         }
 
         fn storage_set(&mut self, key: &str, value: &[u8]) -> bool {
-            if !self.write() {
+            if self.storage_fails || !self.write() {
                 return false;
             }
             self.events.push(Event::StorageSet(key.to_string()));
