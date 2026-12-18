@@ -27,10 +27,9 @@ fn not_supported<T: std::fmt::Debug>(result: &Result<T, HostError>) -> bool {
 /// The module in its own data folder, with every WebSocket of its going to `peer`.
 async fn whatsapp(engine: &Engine, data_dir: &std::path::Path, peer: &Peer) -> (ModuleHandle, mpsc::Receiver<Prompt>) {
     let port: u16 = peer.url().rsplit(':').next().unwrap().parse().unwrap();
-    let net =
-        Net::with_limits(AddressPolicy::AllowLoopbackForTests, limits::for_tests())
-            .serving_hosts_from(SocketAddr::from(([127, 0, 0, 1], port)))
-            .serving_websockets_from(SocketAddr::from(([127, 0, 0, 1], port)));
+    let net = Net::with_limits(AddressPolicy::AllowLoopbackForTests, limits::for_tests())
+        .serving_hosts_from(SocketAddr::from(([127, 0, 0, 1], port)))
+        .serving_websockets_from(SocketAddr::from(([127, 0, 0, 1], port)));
     let (sender, prompts) = mpsc::channel(8);
     let sign_in = SignInPrompts::with_budget(sender, Duration::from_secs(30));
     let ctx = ModuleContext { net, sign_in, ..context_in(data_dir.to_path_buf()) };

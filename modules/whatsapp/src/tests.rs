@@ -933,6 +933,23 @@ fn a_timeout_on_the_sessions_socket_ends_the_ticks_network_part() {
 }
 
 #[test]
+fn a_timeout_met_outside_a_tick_does_not_hold_the_next_tick_back() {
+    let mut world = linked();
+    world.sign_in().unwrap();
+    let sends = world.count(|event| matches!(event, Event::Send(_)));
+    world.host.net_error = NetError::Timeout;
+    world.host.net_fails_when = Some(Box::new(move |events| events.iter().filter(|event| matches!(event, Event::Send(_))).count() > sends + 1));
+    world.tick();
+    // The timeout is met in a restore, not in a tick.
+    let _ = world.restore(ACCOUNT);
+    world.host.net_fails_when = None;
+    let opens = world.opens();
+    world.tick();
+    // The owed device is tried: a socket is opened for it.
+    assert_eq!(world.opens(), opens + 1);
+}
+
+#[test]
 fn a_removal_that_could_not_be_stored_is_stored_on_a_later_tick() {
     let mut world = linked();
     let socket = world.host.peer.seen.last().unwrap().socket;

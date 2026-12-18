@@ -837,6 +837,10 @@ impl Module {
         for socket in self.stale.drain(..) {
             host.close(socket);
         }
+        // Only a halt met in this call counts: one left by another call has cost this one nothing.
+        if let Some(session) = &mut self.session {
+            session.halted = false;
+        }
         // At most one socket open a tick: it is the only step that can take seconds.
         let opened = self.session.as_mut().is_some_and(|session| session.tick(host, &self.root, &mut self.logins));
         let halted = self.session.as_mut().is_some_and(|session| std::mem::take(&mut session.halted));
