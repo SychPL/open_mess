@@ -593,10 +593,18 @@ async fn a_discarded_sign_in_of_a_new_account_is_signed_out() {
     let d = daemon(&[ECHO]).await;
     let state = state(&d);
     sign_in_over_a_binary_socket(&d).await;
+    // A secret as the module would have kept it during that sign-in: the credential, and its name
+    // in the module's storage.
+    let secret = d.credentials.build("open_mess/module/test-echo", "binary/refresh", None).unwrap();
+    secret.set_password("token").unwrap();
+    let names = rusqlite::Connection::open(d.dir.path().join("modules").join("test-echo.sqlite3")).unwrap();
+    names.execute_batch("CREATE TABLE IF NOT EXISTS secrets (account TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY (account, key))").unwrap();
+    names.execute("INSERT INTO secrets (account, key) VALUES ('binary', 'refresh')", []).unwrap();
     let failed = cancelled_sign_in_that_the_module_finished(&state, 1).await;
     assert!(!failed.contains("test-echo:binary"), "{failed}");
     assert!(listed(&state).is_empty());
     assert_eq!(signed_out(&d).await, serde_json::json!(["binary"]));
+    assert!(matches!(secret.get_password(), Err(keyring_core::Error::NoEntry)));
 }
 
 #[tokio::test]
