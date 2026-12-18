@@ -327,8 +327,8 @@ impl Accounts {
             // Another account open_mess has: the module now holds its session, so it is online.
             Some(other) if other.state != REMOVING => {
                 // A module turned off or replaced meanwhile holds no session of it.
-                if refusal == other_account || (discarded.is_some() && current) {
-                    self.renew(&other.id, &info.display_name)?;
+                // Not renewed: its removal began meanwhile, and says so itself.
+                if (refusal == other_account || (discarded.is_some() && current)) && self.renew(&other.id, &info.display_name)? {
                     return Err(Error::Account(match lang {
                         Lang::Pl => format!("{refusal} (zalogowano ponownie konto {})", other.id),
                         Lang::En => format!("{refusal} (signed in account {} again)", other.id),
