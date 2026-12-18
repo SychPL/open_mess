@@ -115,6 +115,17 @@ pub fn unpack(frame: &[u8]) -> Result<Cow<'_, [u8]>, ProtoError> {
     inflate(rest).map(Cow::Owned)
 }
 
+/// Which container a compressed stream's first two bytes announce: 0 gzip, 1 zlib, 2 raw deflate.
+pub fn format(first: u8, second: u8) -> u64 {
+    if (first, second) == (0x1F, 0x8B) {
+        0
+    } else if first & 0x0F == 8 && first >> 4 <= 7 && (u16::from(first) << 8 | u16::from(second)) % 31 == 0 {
+        1
+    } else {
+        2
+    }
+}
+
 /// Inflates what the client's decompressor takes: gzip and zlib by their headers (RFC 1952 magic;
 /// RFC 1950 method 8, window at most 32 KiB and the header check), anything else as raw deflate.
 /// The stream must be complete and its output at most `MAX_FRAME`.
@@ -128,7 +139,7 @@ fn inflate(data: &[u8]) -> Result<Vec<u8>, ProtoError> {
             flate2::read::GzDecoder::new(data).take(MAX_FRAME as u64 + 1).read_to_end(&mut out).map_err(|_| cut)?;
             return if out.len() > MAX_FRAME { Err(ProtoError::TooLarge("inflated frame")) } else { Ok(out) };
         }
-        [cmf, flg, ..] => cmf & 0x0F == 8 && cmf >> 4 <= 7 && (u16::from(cmf) << 8 | u16::from(flg)) % 31 == 0,
+        [cmf, flg, ..] => format(cmf, flg) == 1,
         _ => false,
     };
     // The zlib and deflate readers of flate2 hand out what they have when the input ends early,
@@ -308,6 +319,20 @@ mod tests {
             assert_eq!(unpack(&flagged(flag, &deflated(&node, 0))).unwrap(), node.as_slice());
         }
         assert_eq!(unpack(&pack(&node)).unwrap(), node.as_slice());
+    }
+
+    #[test]
+    fn names_the_container_the_way_the_decoder_picks_it() {
+        let node = vec![7u8; 300];
+        // `deflated` numbers zlib 0 and gzip 1; `format` numbers gzip 0 and zlib 1.
+        for (made, named) in [(0, 1), (1, 0), (2, 2)] {
+            let body = deflated(&node, made);
+            assert_eq!(format(body[0], body[1]), named);
+        }
+        // A raw deflate stream may begin with a byte whose low nibble is 8: the header check tells.
+        assert_eq!(format(0x08, 0x06), 2);
+        assert_eq!(format(0x78, 0x9C), 1);
+        assert_eq!(format(0x88, 0x1C), 2, "a window over 32 KiB is not zlib");
     }
 
     #[test]

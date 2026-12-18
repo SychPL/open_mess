@@ -696,9 +696,21 @@ fn only_a_login_proves_the_new_device() {
         let mut world = begin(&[Answer::Success]);
         world.sign_in().unwrap();
         assert_eq!(world.devices(), (Some(1), vec![]));
+        // The stages are logged, with what followed the answer: nothing, a stream error, the end.
+        let logged = |world: &World, start: &str| world.host.logs.iter().filter(|line| line.starts_with(start)).count();
+        assert_eq!(logged(&world, "handshake finished; server hello bytes: ["), 2);
+        assert_eq!(logged(&world, "pair-device received; refs, ms: [6, "), 1);
+        assert_eq!(logged(&world, "pair-success received"), 1);
+        let how = match after {
+            Reply::Usual => "[1, 515, ",
+            Reply::Other => "[2, 0, ",
+            Reply::Silent => "[0, 0, ",
+        };
+        assert_eq!(logged(&world, &format!("after pair-device-sign; how, code, ms: {how}")), 1);
         // Refused as Removed, by LID and then by phone number: the staged device is deleted.
         let mut world = begin(&[Answer::Failure(401), Answer::Failure(401)]);
         assert_eq!(platform(world.sign_in()), "the phone did not finish linking; try again");
+        assert_eq!(world.host.logs.iter().filter(|line| *line == "the proving login was ended; code: [401]").count(), 1);
         let logins = world.host.peer.logins();
         assert!(matches!(logins[0].kind, Kind::Login { user: 100_000_000_000_001, lid: true, .. }));
         assert!(matches!(logins[1].kind, Kind::Login { user: 48_600_000_001, device: 7, lid: false, .. }));

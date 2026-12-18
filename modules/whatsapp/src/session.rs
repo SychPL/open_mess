@@ -307,7 +307,7 @@ impl Conn {
                     {
                         self.packed += 1;
                         // 0 gzip, 1 zlib, 2 raw deflate.
-                        let format = if (first, second) == (0x1F, 0x8B) { 0 } else { 1 + u64::from(first & 0x0F != 8) };
+                        let format = frame::format(first, second);
                         host::log(host, INFO, "compressed frame; format", &[format]);
                     }
                     let unpacked = frame::unpack(&plain).map_err(|error| refused(host, "frame not unpacked", error))?;
